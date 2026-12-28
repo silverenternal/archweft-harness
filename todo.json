@@ -1,0 +1,322 @@
+{
+  "project": "archweft-harness",
+  "scope": "宿主隔离、配额、审计和单域自改实验的评测编排。网络结构、参数填充、学习规则和模型权重由外部适配器维护。",
+  "status_legend": {
+    "pending": "待开发",
+    "partial": "已有部分实现，尚未通过全部验收",
+    "blocked": "依赖或实机条件不足，注明原因",
+    "verified": "所有验收具备可复核证据"
+  },
+  "policy": [
+    "每项工作完成后更新状态和证据。只保留一个实现，版本由 Git 管理。",
+    "实际模型训练与测试必须经过监护 GPU 和张量环部署。禁止 CPU 回退。",
+    "工程夹具只证明协议行为，独立确认、实机保护和耐久测试分别登记。",
+    "公开证据只用脱敏汇总，原始日志、权重、评测样本和令牌不得提交。"
+  ],
+  "start": [
+    "D01",
+    "D04",
+    "D07"
+  ],
+  "tasks": [
+    {
+      "id": "D01",
+      "owner": "sandbox",
+      "title": "跨池磁盘配额和峰值预留",
+      "priority": "P0",
+      "status": "partial",
+      "depends_on": [],
+      "code_refs": [
+        "src/archweft_harness/records.py"
+      ],
+      "gap": "单个池已有独占写锁和写前预检。不同池仍可重复使用同一额度。",
+      "plan": "在宿主注册允许的池，按物理块核算对象、临时文件、账本和待结预留。持全局锁做整段准入和释放。",
+      "acceptance": [
+        "256 MiB 池、8 MiB 记录、16 GiB 空闲下限各测上下边界和恰好相等。",
+        "并发池、磁盘写满与进程退出时，超额发布和已提交快照损坏均为零。"
+      ],
+      "required_evidence": "峰值占用、拒绝原因与并发故障表",
+      "evidence": []
+    },
+    {
+      "id": "D02",
+      "owner": "sandbox",
+      "title": "增量快照与保留策略",
+      "priority": "P1",
+      "status": "partial",
+      "depends_on": [
+        "D01"
+      ],
+      "code_refs": [
+        "src/archweft_harness/storage.py"
+      ],
+      "gap": "已有压缩分块、内容寻址和跨分支活引用回收。尚无旧格式迁移或持久钉选。",
+      "plan": "引入只读导入器，建立跨代引用清单、独立钉选和可恢复回收。比较完整快照与去重快照。",
+      "acceptance": [
+        "保留最近8份和所有被钉选记录，跨谱系共享块不误删。",
+        "四组代表性快照还原摘要一致率100%，稳态占用降低目标30%，另报峰值与恢复延迟。"
+      ],
+      "required_evidence": "迁移前后摘要及压缩基线",
+      "evidence": []
+    },
+    {
+      "id": "D03",
+      "owner": "sandbox",
+      "title": "断电恢复与谱系账本",
+      "priority": "P0",
+      "status": "partial",
+      "depends_on": [
+        "D01"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "中断租约能按上限结算，单个账本损坏时只能拒绝恢复。",
+      "plan": "维护可验证的双提交点与父子摘要链。仅在存储故障时定位最后完整记录。恢复未决信用和费用，禁止因分数下降自动回滚。",
+      "acceptance": [
+        "注入半写、丢块、篡改、断链、重放、协议和镜像漂移，可信点不足时停止。",
+        "可恢复用例的状态和未决记录完全一致，重复评测、计费和信用结算均为零。"
+      ],
+      "required_evidence": "逐注入点恢复矩阵",
+      "evidence": []
+    },
+    {
+      "id": "D04",
+      "owner": "sandbox",
+      "title": "GPU 监护与张量环部署核验",
+      "priority": "P0",
+      "status": "partial",
+      "depends_on": [],
+      "code_refs": [
+        "src/archweft_harness/sandbox.py"
+      ],
+      "gap": "已有 AMD 单设备租约、传感器检查、超时与回执核对。真实 GPU 作业尚未验证，环核信息仍依赖受信适配器。",
+      "plan": "将允许的设备和温度、内存、进程、冷却策略绑定到签定的宿主配置。接入独立压缩清单和设备进程计量，训练、评测和重载逐次核对。",
+      "acceptance": [
+        "拒绝未压缩、矩阵漏计、CPU 回退、显存越界、其他客户端、无传感器和超时。",
+        "每个真实作业单列设备占用、框架峰值、环核数量与恢复摘要。零保护绕过。"
+      ],
+      "required_evidence": "设备回归、故障注入与实机回执",
+      "evidence": []
+    },
+    {
+      "id": "D05",
+      "owner": "sandbox",
+      "title": "公平调度与分阶段预算",
+      "priority": "P1",
+      "status": "partial",
+      "depends_on": [
+        "D03",
+        "D04"
+      ],
+      "code_refs": [
+        "src/archweft_harness/schedule.py"
+      ],
+      "gap": "已有按谱系配额、等待与实耗调度。一次 step 的总时长仍合记为 learn。",
+      "plan": "拆分启动、压缩、学习、评测、等待、清理和失败时间。按来源去重，增加跨池设备冷却与暂停队列。",
+      "acceptance": [
+        "不同耗时和中断点重放下不超预算，无重复租约、饥饿和重复扣费。",
+        "报告各分支等待P95、超期率、吞吐、有效修改成本及整段墙钟差额。"
+      ],
+      "required_evidence": "独立费用重算与调度时序",
+      "evidence": []
+    },
+    {
+      "id": "D06",
+      "owner": "harness",
+      "title": "能力、回退和成本独立复算",
+      "priority": "P1",
+      "status": "partial",
+      "depends_on": [
+        "H02",
+        "D05"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "已有开发分、逐字节存活和耗时汇总。缺失独立监测与确认报告。",
+      "plan": "分离训练、选拔、延迟、监测及一次确认账本。冻结观察时钟与费用，按母图、文件、祖先聚类重算。",
+      "acceptance": [
+        "七组冻结端点重算误差不超过0.0001分。列出有效分母、失败、删失与不确定度。",
+        "置换观察结果、运行时长和缺测模式，训练及选拔摘要不变。"
+      ],
+      "required_evidence": "分层趋势、负迁移与反事实复算报告",
+      "evidence": []
+    },
+    {
+      "id": "D07",
+      "owner": "sandbox",
+      "title": "进程隔离与不可修改边界",
+      "priority": "P0",
+      "status": "partial",
+      "depends_on": [],
+      "code_refs": [
+        "src/archweft_harness/sandbox.py"
+      ],
+      "gap": "已有独立命名空间、空环境、只读挂载和有界收发。当前仅面向受信脚本。",
+      "plan": "收缩系统运行时挂载，固定运行时清单，落实 cgroup 内存、进程和整个进程树终止。限制请求、回复、回执字段与大小。",
+      "acceptance": [
+        "训练进程不能读取外测、主机凭据、评分器或改写宿主限额。非法字段、链接和镜像漂移全部拒绝。",
+        "状态查询、准备和恢复不启动模型或服务。进程树退出后无遗留进程或设备占用。"
+      ],
+      "required_evidence": "挂载清单、负向测试与进程退出记录",
+      "evidence": []
+    },
+    {
+      "id": "D08",
+      "owner": "sandbox",
+      "title": "有界持续运行与故障演练",
+      "priority": "P1",
+      "status": "partial",
+      "depends_on": [
+        "D02",
+        "D05",
+        "D06",
+        "D07",
+        "H01"
+      ],
+      "code_refs": [
+        "src/archweft_harness/cli.py"
+      ],
+      "gap": "入口只执行单步，不自动重试或启动常驻服务。",
+      "plan": "增加显式启停、最大步数与墙钟、暂停点、恢复确认和资源趋势。先离线再单卡短程，最后独立登记长程。",
+      "acceptance": [
+        "离线至少200步无断链、悬空引用、重复结算和配额超限。",
+        "另报实机连续时长、作业数、被中断次数及内存和磁盘斜率。离线结果不能代替实机验收。"
+      ],
+      "required_evidence": "离线长程轨迹与单独实机耐久记录",
+      "evidence": []
+    },
+    {
+      "id": "H01",
+      "owner": "harness",
+      "title": "模型适配器与协议兼容",
+      "priority": "P0",
+      "status": "partial",
+      "depends_on": [
+        "D04",
+        "D07"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "当前只提供 JSON 协议，不附带模型或原训练镜像。",
+      "plan": "在模型侧实现固定入口。传递架构、参数、学习器和经验的可携带状态。宿主按白名单记录摘要，复核张量接口和重载。",
+      "acceptance": [
+        "盲答提交后仅训练阶段揭示训练真值，评测不返回状态。",
+        "同一合法检查点热运行和冷重载硬输出一致。协议变更、漏压缩和不可重建状态均中止。"
+      ],
+      "required_evidence": "跨仓契约测试与脱敏回执",
+      "evidence": []
+    },
+    {
+      "id": "H02",
+      "owner": "harness",
+      "title": "单域数据分区与选拔隔离",
+      "priority": "P0",
+      "status": "partial",
+      "depends_on": [
+        "D07"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "已有单域固定计划、训练与开发题族精确去重。缺少近重复及反事实审计。",
+      "plan": "按母程序、同构图、文件族和近重复联合分区。反事实双题同区。非目标域完全隔离，独立观察记录单向写入。",
+      "acceptance": [
+        "污染样本跨区数为零。主域标签扰动能改变可学习窗口，非主域扰动不改变赢家。",
+        "分开报告开发、复测、监测和一次性确认样本，已消费确认集禁止重用。"
+      ],
+      "required_evidence": "分区摘要和干预差分",
+      "evidence": []
+    },
+    {
+      "id": "H03",
+      "owner": "harness",
+      "title": "程序语义与真实补全桥接",
+      "priority": "P1",
+      "status": "partial",
+      "depends_on": [
+        "H02"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "已有16字节自由续写全对率和前缀存活。没有候选截断前后的细分。",
+      "plan": "分开受限执行、源码补全和模型编辑。记录同名覆盖、新旧值干预、候选截断、排序及最终选择。在相同预算比较真状态、打乱、占位、仅终值和直接续写。",
+      "acceptance": [
+        "逐级报告可达率、首错、不可整段复制组完整命中率与样本数。",
+        "真实文件留出独立评分，执行输出和教师强制结果不得替代自由生成。"
+      ],
+      "required_evidence": "候选流失表与桥接效应区间",
+      "evidence": []
+    },
+    {
+      "id": "H04",
+      "owner": "harness",
+      "title": "单目标与混合对照",
+      "priority": "P1",
+      "status": "pending",
+      "depends_on": [
+        "H01",
+        "H02",
+        "D05"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "现有单域入口缺少隔离的对照编排。",
+      "plan": "建立训练域与选拔域的二乘二设计，外加固定改进器及固定结构训练。每臂独立队列、历史和计费。先固定时间再另做等监督复验。",
+      "acceptance": [
+        "同父同题同时间窗，预锁主终点、种子和失败分母。",
+        "单报训练效应、选拔效应、交互及监督量差异。短程筛查不得作独立确认。"
+      ],
+      "required_evidence": "预注册清单和配对重算",
+      "evidence": []
+    },
+    {
+      "id": "H05",
+      "owner": "harness",
+      "title": "自主课程与出题器评测",
+      "priority": "P2",
+      "status": "pending",
+      "depends_on": [
+        "H03",
+        "H04"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "尚未支持课程的配对干预。",
+      "plan": "固定目标技能，从同父状态分叉练来源、直接练目标与空更新。对照固定、随机、进度与迁移调度，另做跨谱系出题器交换。",
+      "acceptance": [
+        "有向迁移矩阵按时段、父本和成本报告，缺边不补零。",
+        "验题、拒题与重复题均计费，独立母图收益优于直接练习方可晋升。"
+      ],
+      "required_evidence": "课程效应、预测校准与题族多样性",
+      "evidence": []
+    },
+    {
+      "id": "H06",
+      "owner": "harness",
+      "title": "递归接管、继承与突变辨识",
+      "priority": "P1",
+      "status": "pending",
+      "depends_on": [
+        "H04",
+        "D06"
+      ],
+      "code_refs": [
+        "src/archweft_harness/harness.py"
+      ],
+      "gap": "现有父子选优不能分离额外搜索和后代接管。",
+      "plan": "将实际提案者与被编辑者分开。固定初代持续编辑最新候选对照后代接管，交叉冻结或成长的经验。增加移除、恢复、移植与共同初始化重跑。",
+      "acceptance": [
+        "按独立父系报告曲线面积差、固定水平到达时间及未达比例，所有失败分支计费。",
+        "全对率、连续量和因果效应分别报告。能力形成、祖先贡献、接管增益与突变逐项判定。"
+      ],
+      "required_evidence": "因果移植与固定执行者对照表",
+      "evidence": []
+    }
+  ]
+}

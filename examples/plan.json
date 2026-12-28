@@ -1,0 +1,24 @@
+{
+  "domain": "code",
+  "initial": {},
+  "policy": {
+    "quota_mib": 256,
+    "reserve_mib": 16384,
+    "keep": 8,
+    "rest_s": 45,
+    "pci": "0000:00:00.0",
+    "render": "renderD000",
+    "worker_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "caps": {"seed": 480000},
+    "total_ms": 480000
+  },
+  "jobs": [
+    {
+      "id": "trial",
+      "lineage": "seed",
+      "limit_ms": 480000,
+      "train": [{"family":"bind", "prompt":"x = 2\n", "target":"print(x + 1)    "}],
+      "dev": [{"family":"filter", "prompt":"if valid:\n", "target":"    return items"}]
+    }
+  ]
+}
