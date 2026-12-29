@@ -4,6 +4,8 @@
 
 本项目从 ArchWeft 的沙箱和调度逻辑拆出，独立安装。公开包不含模型、训练数据、实验历史或生产适配器。当前支持协议自检和受控单步编排。真实 GPU、模型对接与长期稳定性尚未验证。开发计划见 [todo.json](todo.json)。
 
+模型与沙箱开发者请先读[交接说明](docs/model-sandbox.md)。文档列出现有 worker 的输入输出，并给出动态 SDK 的发现、纠错与搜索示例。工具通道仍待联调。
+
 ## 离线检查
 
 在支持非特权用户命名空间的 Linux 使用 Python 3.11+、Bubblewrap、util-linux 和 /usr/bin/python3。当前挂载配置面向 /lib 和 /lib64 指向 /usr/lib 的系统。运行时只依赖 Python 标准库。
