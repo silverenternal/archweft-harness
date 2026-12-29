@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-exec bwrap --die-with-parent --bind / / --dev /dev --proc /proc --tmpfs /sys \
+exec bwrap --die-with-parent --unshare-net --bind / / --dev /dev --proc /proc --tmpfs /sys \
   --chdir "$PWD" -- sh -ec '
     test ! -e /dev/kfd && test ! -e /dev/dri
     export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src
     ruff check src tests
     ruff format --check src tests
     python3 -m unittest discover -s tests -v
+    python3 -m archweft_harness.cli validate examples/plan.json
     python3 -m archweft_harness.cli selftest
   '
