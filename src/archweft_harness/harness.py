@@ -2,16 +2,10 @@
 
 import math
 import time
+
 from . import sandbox, schedule, storage
-from .records import CAP, require, writer, commit, read, dump, sha, preflight, usage
-
-
-def valid_target(domain, target):
-    if domain == "tensor":
-        return type(target) in (int, float) and math.isfinite(target)
-    return type(target) is str and (
-        len(target.encode()) == 16 if domain == "code" else bool(target.strip())
-    )
+from .network import policy as search_policy
+from .records import CAP, commit, dump, preflight, read, require, sha, usage, valid_target, writer
 
 
 def score(domain, rows, answers):
@@ -31,7 +25,7 @@ def score(domain, rows, answers):
                 if a != b:
                     break
                 prefixes[i] += 1
-    return dict(n=len(rows), sum=total, mean=total / len(rows), prefix_hits=prefixes)
+    return {"n": len(rows), "sum": total, "mean": total / len(rows), "prefix_hits": prefixes}
 
 
 def prepare(plan):
@@ -41,12 +35,13 @@ def prepare(plan):
         "plan",
     )
     p = plan["policy"]
-    limits = dict(quota_mib=32, reserve_mib=16384, keep=2, rest_s=45, total_ms=1)
+    limits = {"quota_mib": 32, "reserve_mib": 16384, "keep": 2, "rest_s": 45, "total_ms": 1}
     require(
-        set(p) == set(limits) | {"caps", "pci", "render", "worker_sha256"}
+        set(p) - {"search"} == set(limits) | {"caps", "pci", "render", "worker_sha256"}
         and all(type(p[k]) is int and p[k] >= v for k, v in limits.items()),
         "policy",
     )
+    search_policy.parse(p)
     require(isinstance(plan["jobs"], list) and plan["jobs"], "queue")
     book = schedule.create(p["total_ms"], p["caps"])
     seen = {}
@@ -71,7 +66,7 @@ def prepare(plan):
                     key = (k, row[k].strip())
                     require(seen.setdefault(key, split) == split, "cross-split reuse")
     require(len(dump(plan["initial"])) <= CAP, "initial cap")
-    return dict(schema=1, plan=sha(dump(plan)), book=book, history={}, receipts={})
+    return {"schema": 1, "plan": sha(dump(plan)), "book": book, "history": {}, "receipts": {}}
 
 
 def propose(plan, job, state, call):
@@ -104,15 +99,15 @@ def propose(plan, job, state, call):
     parent = evaluate(state)
     child = evaluate(candidate)
     take = child["mean"] > parent["mean"]
-    return candidate if take else state, dict(
-        train=train_score,
-        parent=parent,
-        child=child,
-        accepted=take,
-        blind_digest=sha(dump(blind)),
-        before=sha(dump(state)),
-        proposal=sha(dump(candidate)),
-    )
+    return candidate if take else state, {
+        "train": train_score,
+        "parent": parent,
+        "child": child,
+        "accepted": take,
+        "blind_digest": sha(dump(blind)),
+        "before": sha(dump(state)),
+        "proposal": sha(dump(candidate)),
+    }
 
 
 def status(root):
@@ -120,13 +115,14 @@ def status(root):
     for history in data["history"].values():
         for m in history:
             storage.load(root, m)
-    return dict(
-        plan=data["plan"],
-        active=data["book"]["active"],
-        queued=len(data["book"]["queue"]),
-        disk_bytes=usage(root),
-        report=schedule.report(data["book"]),
-    )
+    return {
+        "plan": data["plan"],
+        "active": data["book"]["active"],
+        "queued": len(data["book"]["queue"]),
+        "disk_bytes": usage(root),
+        **({"search_mode": data["search_mode"]} if "search_mode" in data else {}),
+        "report": schedule.report(data["book"]),
+    }
 
 
 def recover(root, plan):
@@ -163,19 +159,32 @@ def step(root, plan, script):
         history = data["history"].setdefault(branch, [])
         state = storage.load(root, history[-1]) if history else plan["initial"]
         job = next(j for j in plan["jobs"] if j["id"] == active["job"])
+        cfg = search_policy.for_job(cfg, len(book["done"]))
         # Simultaneous space for old book, lease, replacement and new state.
         preflight(root, 3 * CAP + 1024**2, cfg)
         require(len(dump(data)) < CAP - 65536, "book full")
+        # The lease is still private until commit. Failed isolation never charges a job.
+        runtime_id = sandbox.preflight(script, cfg)
+        if path.exists():
+            require(data.get("runtime_sha256") == runtime_id, "pool runtime drift or unpinned")
+        data["runtime_sha256"] = runtime_id
+        if "search" in cfg:
+            data["search_mode"] = cfg["search"]["mode"]
         commit(root, path, data, cfg)
         start = time.monotonic()
         guards = []
+        search_audit = None
 
         def call(req):
+            nonlocal search_audit
             if guards or book["done"]:
                 time.sleep(cfg["rest_s"])
             left = active["limit"] / 1000 - (time.monotonic() - start)
             require(left > 0, "job expired")
             payload, guard = sandbox.run(script, req, left, cfg)
+            if req["phase"] == "learn" and "search" in cfg:
+                search_audit = guard["guard"]["search"]
+                require(search_audit.get("mode") == "mock", "missing mock search evidence")
             guards.append(guard)
             return payload
 
@@ -189,4 +198,7 @@ def step(root, plan, script):
         schedule.settle(book, job["id"], {"learn": elapsed}, effective=receipt["accepted"])
         commit(root, path, data, cfg)
         storage.collect(root, [m for seq in data["history"].values() for m in seq])
-        return dict(admitted=True, job=job["id"], score=receipt, charged_ms=elapsed)
+        summary = {"admitted": True, "job": job["id"], "score": receipt, "charged_ms": elapsed}
+        if search_audit is not None:
+            summary["search"] = search_audit
+        return summary

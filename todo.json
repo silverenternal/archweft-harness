@@ -151,16 +151,19 @@
       "status": "partial",
       "depends_on": [],
       "code_refs": [
-        "src/archweft_harness/sandbox.py"
+        "src/archweft_harness/sandbox.py",
+        "src/archweft_harness/runtime.py",
+        "src/archweft_harness/resources.py",
+        "tests/test_isolation.py"
       ],
-      "gap": "已有独立命名空间、空环境、只读挂载和有界收发。当前仅面向受信脚本。",
+      "gap": "基础隔离已有离线回归。统一 cgroup v2 实际限额、宿主中断清理及 AMD 设备释放待目标机验证。网络专项另议。仅支持受信脚本。",
       "plan": "收缩系统运行时挂载，固定运行时清单，落实 cgroup 内存、进程和整个进程树终止。限制请求、回复、回执字段与大小。",
       "acceptance": [
         "训练进程不能读取外测、主机凭据、评分器或改写宿主限额。非法字段、链接和镜像漂移全部拒绝。",
         "状态查询、准备和恢复不启动模型或服务。进程树退出后无遗留进程或设备占用。"
       ],
       "required_evidence": "挂载清单、负向测试与进程退出记录",
-      "evidence": []
+      "evidence": ["docs/isolation.md"]
     },
     {
       "id": "D08",

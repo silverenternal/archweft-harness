@@ -1,9 +1,10 @@
 """Compressed content-addressed state with a bounded integrity-checked reader."""
 
-import zlib
-import re
 import json
-from .records import CAP, require, sha, dump, preflight, atomic, sync_directory
+import re
+import zlib
+
+from .records import CAP, atomic, dump, input_bytes, preflight, require, sha, sync_directory
 
 SLICE = CAP // 32
 
@@ -35,7 +36,7 @@ def load(root, manifest):
         require(
             path.is_file() and path.stat().st_size <= SLICE + 4096, "missing or oversized object"
         )
-        data = path.read_bytes()
+        data = input_bytes(path, SLICE + 4096)
         require(sha(data) == key, "object integrity")
         raw.extend(inflate(data, SLICE))
     require(sha(raw) == manifest["digest"], "manifest integrity")
@@ -62,7 +63,7 @@ def save(root, state, cfg):
     folder.mkdir(exist_ok=True)
     for key, data in new.items():
         atomic(root, block(root, key), data)
-    manifest = dict(chunks=chunks, digest=sha(raw))
+    manifest = {"chunks": chunks, "digest": sha(raw)}
     require(load(root, manifest) == state, "readback")
     return manifest
 

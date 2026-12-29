@@ -1,13 +1,14 @@
 """All workers here are in-memory protocol fixtures. No model is loaded."""
 
 import json
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
-from archweft_harness import harness as h, schedule, storage, sandbox
-from archweft_harness.records import sha, read, preflight, Hold, writer
+from archweft_harness import harness as h
+from archweft_harness import sandbox, schedule, storage
+from archweft_harness.records import Hold, preflight, read, sha, writer
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "plan.json"
 
@@ -23,6 +24,9 @@ class HarnessTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.calls = []
+        probe = patch.object(sandbox, "preflight", return_value="a" * 64)
+        self.preflight = probe.start()
+        self.addCleanup(probe.stop)
         disk = patch("archweft_harness.records.shutil.disk_usage")
         disk.start().return_value.free = 2**40
         self.addCleanup(disk.stop)
@@ -53,14 +57,65 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(h.status(self.root)["report"]["jobs"], 1)
         self.assertEqual(len(self.calls), 4)
 
+    def test_mock_search_step_records_only_learning_audit(self):
+        self.policy["search"] = {"mode": "mock"}
+        audit = {"mode": "mock", "counts": {"requests": 1}, "charged": 1}
+
+        def execute(script, req, seconds, cfg):
+            guard = {"search": audit} if req["phase"] == "learn" else {}
+            return self.worker(req), {"guard": guard}
+
+        with patch.object(sandbox, "run", side_effect=execute):
+            result = h.step(self.root, self.plan, self.script)
+        self.assertEqual(result["search"], audit)
+        self.assertEqual(h.status(self.root)["search_mode"], "mock")
+        record = read(self.root / "book.json")["receipts"][self.job["id"]]
+        self.assertEqual([bool(s["guard"]) for s in record["device"]], [False, True, False, False])
+
+    def test_preflight_failure_does_not_publish_a_lease(self):
+        self.preflight.side_effect = Hold("preflight")
+        with self.assertRaises(Hold):
+            self.step()
+        self.assertFalse(list(self.root.iterdir()))
+        self.assertFalse(self.calls)
+
+    def test_pool_rejects_a_different_approved_runtime(self):
+        second = dict(self.job, id="second")
+        self.plan["jobs"].append(second)
+        self.policy["total_ms"] *= 2
+        self.policy["caps"][self.job["lineage"]] *= 2
+        self.step()
+        book = self.root / "book.json"
+        before = book.read_bytes()
+        self.preflight.return_value = "b" * 64
+        with self.assertRaisesRegex(ValueError, "pool runtime drift"):
+            self.step()
+        self.assertEqual(before, book.read_bytes())
+        self.assertEqual(len(self.calls), 4)
+
+    def test_management_never_starts_worker_or_service(self):
+        with (
+            patch.object(sandbox, "run", side_effect=Hold("interrupted")),
+            self.assertRaises(Hold),
+        ):
+            h.step(self.root, self.plan, self.script)
+        with patch("subprocess.Popen", side_effect=AssertionError("spawn")):
+            h.prepare(self.plan)
+            h.status(self.root)
+            h.recover(self.root, self.plan)
+            with self.assertRaises(ValueError):
+                h.recover(self.root, self.plan)
+
     def test_refuse_extra_score_field(self):
         with self.assertRaises(ValueError):
-            h.propose(self.plan, self.job, {}, lambda r: dict(answers=["z" * 16], score=1))
+            h.propose(self.plan, self.job, {}, lambda r: {"answers": ["z" * 16], "score": 1})
 
     def test_interruption_is_charged_once(self):
-        with patch.object(sandbox, "run", side_effect=Hold("injected")):
-            with self.assertRaises(Hold):
-                h.step(self.root, self.plan, self.script)
+        with (
+            patch.object(sandbox, "run", side_effect=Hold("injected")),
+            self.assertRaises(Hold),
+        ):
+            h.step(self.root, self.plan, self.script)
         with self.assertRaises(ValueError):
             self.step()
         self.assertEqual(
@@ -83,9 +138,8 @@ class HarnessTests(unittest.TestCase):
             h.status(self.root)
 
     def test_link_and_lock(self):
-        with writer(self.root):
-            with self.assertRaises(Hold):
-                self.step()
+        with writer(self.root), self.assertRaises(Hold):
+            self.step()
         (self.root / "objects").symlink_to(self.root.parent)
         with self.assertRaises(ValueError):
             self.step()
@@ -132,16 +186,22 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(schedule.lease(book, 0))
 
     def test_receipts(self):
-        r = dict(
-            hip="fixture",
-            device="fixture",
-            backend="cuda",
-            ring=dict(matrices=2, bonds={"4": 2}, bytes=4, fp16=8, correction_bytes=0),
-            dense_masters=0,
-            peak=1,
-            device_total=10,
-        )
-        g = dict(samples=1, device_peak_used=3, kfd_peak_rss=3)
+        r = {
+            "hip": "fixture",
+            "device": "fixture",
+            "backend": "cuda",
+            "ring": {
+                "matrices": 2,
+                "bonds": {"4": 2},
+                "bytes": 4,
+                "fp16": 8,
+                "correction_bytes": 0,
+            },
+            "dense_masters": 0,
+            "peak": 1,
+            "device_total": 10,
+        }
+        g = {"samples": 1, "device_peak_used": 3, "kfd_peak_rss": 3}
         sandbox.verify_device(r, g)
         for key, value in [("hip", None), ("dense_masters", 1), ("backend", "cpu"), ("peak", 2)]:
             with self.assertRaises(ValueError):

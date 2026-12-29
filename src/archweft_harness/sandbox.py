@@ -1,15 +1,17 @@
 """Linux single-GPU host guard. The worker only sees one JSON request."""
 
-import json
 import os
 import re
 import socket
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from .records import CAP, MIB, Hold, dump, require, sha
+from . import resources, runtime
+from .network import channel
+from .network import policy as search_policy
+from .records import CAP, MIB, Hold, decode, dump, require, sha, valid_target
 
 KFD = Path("/sys/class/kfd/kfd/proc")
 
@@ -73,10 +75,16 @@ def check_gpu(gpu, worker=None):
     if not active:
         if int((gpu / "gpu_busy_percent").read_text()) > 45:
             raise Hold("busy")
-        f = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], capture_output=True, timeout=5)
-        if f.returncode != 1 or f.stdout.strip():
-            raise Hold("KFD in use")
+        check_idle_clients()
     return temps
+
+
+def check_idle_clients():
+    if any(p.name.isdecimal() for p in KFD.iterdir()):
+        raise Hold("unreleased GPU client")
+    f = subprocess.run(["/usr/bin/fuser", "/dev/kfd"], check=False, capture_output=True, timeout=5)
+    if f.returncode != 1 or f.stdout.strip() or f.stderr.strip():
+        raise Hold("KFD in use or unavailable")
 
 
 @contextmanager
@@ -104,7 +112,7 @@ def worker_rss(worker):
     return pages * os.sysconf("SC_PAGE_SIZE")
 
 
-def command(fd, render=None):
+def command(fd, render=None, *, staged=False, sdk=None):
     args = [
         "/usr/bin/prlimit",
         "--core=0",
@@ -119,18 +127,7 @@ def command(fd, render=None):
         "--clearenv",
         "--cap-drop",
         "ALL",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
+        *(runtime.approved_mounts() if staged or render else runtime.smoke_mounts()),
         "--proc",
         "/proc",
         "--dev",
@@ -149,16 +146,28 @@ def command(fd, render=None):
     ]
     if render is not None:
         require(re.fullmatch("renderD[0-9]+", render), "render node")
-        for path in ("/opt/rocm", "/sys", "/etc/ld.so.cache"):
-            if Path(path).exists():
-                args += ["--ro-bind", path, path]
+        args += ["--ro-bind", "/sys", "/sys"]
         for path in ("/dev/kfd", "/dev/dri/" + render):
             args += ["--dev-bind", path, path]
         args += ["--setenv", "ROCR_VISIBLE_DEVICES", "0"]
-    for key, value in dict(
-        PATH="/usr/bin", HOME="/tmp", TMPDIR="/tmp", LANG="C.UTF-8", OMP_NUM_THREADS="2"
-    ).items():
+    for key, value in {
+        "PATH": "/usr/bin",
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LANG": "C.UTF-8",
+        "OMP_NUM_THREADS": "2",
+    }.items():
         args += ["--setenv", key, value]
+    entry = ["/worker.py"]
+    if sdk:
+        args.extend(sdk)
+        entry = [
+            "-c",
+            (
+                "import runpy,sys; sys.path.insert(0,'/sdk'); "
+                "runpy.run_path('/worker.py',run_name='__main__')"
+            ),
+        ]
     return args + [
         "--remount-ro",
         "/dev",
@@ -169,73 +178,105 @@ def command(fd, render=None):
         "--",
         "/usr/bin/python3",
         "-IB" if render else "-ISB",
-        "/worker.py",
+        *entry,
     ]
 
 
-def _invoke(script, request, timeout, policy=None):
+def _invoke(script, request, timeout, policy=None, *, probe=False, search=None):
     require(0 < timeout <= 600, "timeout")
     raw = dump(request)
     require(len(raw) <= 2 * CAP and 0 < len(script) <= MIB, "protocol cap")
-    gpu = device(policy) if policy else None
+    render = policy["render"] if policy is not None else None
+    gpu = device(policy) if policy is not None and not probe else None
     start = time.monotonic()
     peak = rss = samples = 0
+    if search is not None:
+        require(request.get("phase") == "learn", "search outside learning")
     with (
         os.fdopen(os.memfd_create("script"), "w+b") as code,
         os.fdopen(os.memfd_create("request"), "w+b") as inp,
         os.fdopen(os.memfd_create("reply"), "w+b") as out,
+        channel.session(search) as (client, broker),
     ):
         code.write(script)
         code.seek(0)
         inp.write(raw)
         inp.seek(0)
         fd = code.fileno()
-        args = command(fd, policy["render"] if gpu else None)
-        proc = subprocess.Popen(
-            args,
-            stdin=inp,
-            stdout=out,
-            stderr=subprocess.DEVNULL,
-            pass_fds=(fd,),
-            start_new_session=True,
-        )
-        try:
-            while proc.poll() is None:
-                if time.monotonic() - start >= timeout:
-                    raise Hold("worker timeout")
-                if gpu:
-                    check_gpu(gpu, proc.pid)
-                    peak = max(peak, int((gpu / "mem_info_vram_used").read_text()))
-                    rss = max(rss, worker_rss(proc.pid))
-                    samples += 1
-                time.sleep(0.1)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        search_fd = client.fileno() if client is not None else None
+        sdk = channel.sdk_args(search_fd, search.max_results) if search is not None else None
+        args = command(fd, render if gpu else None, staged=policy is not None, sdk=sdk)
+        limits = {}
+        with resources.group(render) if policy is not None else nullcontext() as leaf:
+            if leaf is not None:
+                args = resources.launch_args(leaf, args)
+            if time.monotonic() - start >= timeout:
+                raise Hold("worker startup timeout")
+            proc = subprocess.Popen(
+                args,
+                stdin=inp,
+                stdout=out,
+                stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin", "LANG": "C.UTF-8"},
+                pass_fds=(fd,) if search_fd is None else (fd, search_fd),
+                start_new_session=True,
+            )
+            try:
+                if client is not None:
+                    client.close()
+                while proc.poll() is None:
+                    if time.monotonic() - start >= timeout:
+                        raise Hold("worker timeout")
+                    if gpu:
+                        check_gpu(gpu, proc.pid)
+                        peak = max(peak, int((gpu / "mem_info_vram_used").read_text()))
+                        rss = max(rss, worker_rss(proc.pid))
+                        samples += 1
+                    time.sleep(0.05)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=resources.CLEANUP_SECONDS)
+            if leaf is not None:
+                resources.drain(leaf)
+                limits = resources.sample(leaf)
+        if broker is not None:
+            limits["search"] = channel.finish(broker)
         seconds = time.monotonic() - start
         require(proc.returncode == 0 and seconds <= timeout, "worker failed or expired")
         out.seek(0)
-        result = json.loads(out.read(2 * CAP + 1))
+        data = out.read(2 * CAP + 1)
+        require(0 < len(data) <= 2 * CAP, "reply size")
+        result = decode(data)
         return result, dict(
-            seconds=seconds, samples=samples, device_peak_used=peak, kfd_peak_rss=rss
+            seconds=seconds, samples=samples, device_peak_used=peak, kfd_peak_rss=rss, **limits
         )
 
 
 def verify_device(result, guard):
+    fields = {"hip", "device", "backend", "device_total", "peak", "dense_masters", "ring"}
+    require(type(result) is dict and set(result) == fields, "receipt fields")
+    require(len(dump(result)) <= 64 * 1024, "receipt size")
     stats = result["ring"]
     require(
-        result["hip"]
-        and result["device"]
+        type(stats) is dict
+        and set(stats) == {"matrices", "bonds", "bytes", "fp16", "correction_bytes"}
+        and type(stats["bonds"]) is dict
+        and all(type(k) is str and k.strip() for k in stats["bonds"])
+        and all(type(stats[k]) is int for k in stats if k != "bonds")
+        and all(type(result[k]) is int for k in ("device_total", "peak", "dense_masters")),
+        "receipt types",
+    )
+    require(
+        all(type(result[k]) is str and result[k].strip() for k in ("hip", "device"))
         and result["backend"] == "cuda"
-        and type(stats["matrices"]) is int
         and stats["matrices"] > 0
         and all(type(v) is int and v > 0 for v in stats["bonds"].values())
         and stats["matrices"] == sum(stats["bonds"].values())
         and 0 < stats["bytes"] < stats["fp16"]
         and stats["correction_bytes"] == 0
         and result["dense_masters"] == 0
-        and 0 < result["peak"] <= result["device_total"] * 0.12
+        and 0 < result["peak"] * 100 <= result["device_total"] * 12
         and guard["samples"] > 0
         and 0 < guard["device_peak_used"] <= 5500 * MIB
         and guard["kfd_peak_rss"] > 0,
@@ -243,24 +284,133 @@ def verify_device(result, guard):
     )
 
 
+def validate_request(request):
+    require(type(request) is dict, "request")
+    phase = request.get("phase")
+    fields = {"phase", "domain", "state", "prompts"}
+    if phase == "learn":
+        fields.update(("blind", "targets"))
+    require(phase in ("blind", "learn", "probe") and set(request) == fields, "request fields")
+    prompts = request["prompts"]
+    require(
+        request["domain"] in ("code", "qa", "tensor")
+        and type(prompts) is list
+        and prompts
+        and all(type(p) is str and p.strip() for p in prompts)
+        and len(dump(request["state"])) <= CAP,
+        "request data",
+    )
+    if phase == "learn":
+        for k in ("blind", "targets"):
+            require(
+                type(request[k]) is list
+                and len(request[k]) == len(prompts)
+                and all(valid_target(request["domain"], item) for item in request[k]),
+                "learn rows",
+            )
+    require(len(dump(request)) <= 2 * CAP, "request size")
+
+
 def run(script, request, timeout, policy):
     deadline = time.monotonic() + timeout
+    validate_request(request)
     require(sha(script) == policy["worker_sha256"], "worker drift")
     gpu = device(policy)
     with gpu_lease(gpu):
         check_gpu(gpu)
-        response, guard = _invoke(script, request, deadline - time.monotonic(), policy)
-        require(set(response) == {"payload", "receipt"}, "worker envelope")
+        try:
+            response, guard = _invoke(
+                script,
+                request,
+                deadline - time.monotonic(),
+                policy,
+                search=search_policy.grant(policy, request["phase"]),
+            )
+        finally:
+            check_idle_clients()
+        require(
+            type(response) is dict and set(response) == {"payload", "receipt"}, "worker envelope"
+        )
         verify_device(response["receipt"], guard)
-        return response["payload"], dict(guard=guard, worker=response["receipt"])
+        guard["runtime_sha256"] = os.environ["ARCHWEFT_RUNTIME_SHA256"]
+        return response["payload"], {"guard": guard, "worker": response["receipt"]}
 
 
-def selftest():
+def selftest(policy=None):
     """Fixed engineering fixture only. No device or arbitrary worker path."""
     script = b"""import json,os,sys
 assert json.load(sys.stdin)=={'probe':1}
 assert not any(os.path.exists(p) for p in ['/home','/root','/data','/dev/kfd','/dev/dri','/sys'])
 assert not any(k in os.environ for k in ['GH_TOKEN','GITHUB_TOKEN','SSH_AUTH_SOCK'])
+assert os.getcwd()=='/tmp'
+assert os.statvfs('/worker.py').f_flag & os.ST_RDONLY
+assert os.statvfs('/usr/bin/python3').f_flag & os.ST_RDONLY
+with open('/tmp/probe','xb') as f: f.write(b'ok')
 print(json.dumps({'isolation':'passed','model_run':False}))
 """
-    return _invoke(script, {"probe": 1}, 10)[0]
+    result, _ = _invoke(script, {"probe": 1}, 60 if policy else 10, policy, probe=True)
+    require(result == {"isolation": "passed", "model_run": False}, "isolation probe")
+    return result
+
+
+def search_selftest(policy=None):
+    """Fixed, device-free end-to-end exercise. Never substitute a model score."""
+    script = b"""import json,sys
+from archweft_tools import web
+assert json.load(sys.stdin)['phase']=='learn'
+rows=web.search('Python', 2)
+assert len(rows)==2 and rows==web.search('Python', 2)
+assert all(r.source=='mock.invalid' for r in rows)
+print(json.dumps([r._asdict() for r in rows]))
+"""
+    rows, guard = _invoke(
+        script,
+        {"phase": "learn"},
+        60 if policy else 10,
+        policy,
+        probe=True,
+        search=search_policy.Limits(),
+    )
+    require(guard["search"]["counts"].get("cache_hits") == 1, "mock search probe")
+    return {"model_run": False, "search": guard["search"], "results": rows}
+
+
+def practice_selftest(seed, policy=None):
+    """A fixed client demonstrates discovery. Never evaluate model-generated Python."""
+    limits = search_policy.parse({"search": {"mode": "mock", "practice_seed": seed}})
+    script = b"""import json
+from archweft_tools import web
+trace = []
+def observe(expr):
+    reply = web.practice(expr)
+    trace.append({'expr': expr, 'reply': reply})
+    return reply
+
+module, = observe('dir()')['names']
+method, = observe('dir(' + module + ')')['names']
+name = module + '.' + method
+wrong = observe(name + '(q="Python")')
+assert wrong == {'error':'wrong_arguments'}
+reply = observe(name + '("Python")')
+assert len(reply['results']) == 1 and reply['results'][0]['source'] == 'mock.invalid'
+print(json.dumps({'discovered':name, 'first_error':wrong['error'], 'trace':trace}))
+"""
+    result, guard = _invoke(
+        script, {"phase": "learn"}, 60 if policy else 10, policy, probe=True, search=limits
+    )
+    require(guard["search"]["counts"].get("first_success_at") == 2, "practice probe")
+    return {"model_run": False, "search": guard["search"], **result}
+
+
+def preflight(script, policy):
+    require(0 < len(script) <= MIB and sha(script) == policy["worker_sha256"], "worker input")
+    selftest(policy)
+    limits = search_policy.parse(policy)
+    if limits is not None and limits.practice_seed is not None:
+        practice_selftest(limits.practice_seed, policy)
+    elif limits is not None:
+        search_selftest(policy)
+    gpu = device(policy)
+    with gpu_lease(gpu):
+        check_gpu(gpu)
+    return os.environ["ARCHWEFT_RUNTIME_SHA256"]

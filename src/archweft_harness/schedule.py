@@ -1,6 +1,7 @@
 """Serializable single-device admission. All time amounts are integer milliseconds."""
 
 from math import ceil
+
 from .records import require
 
 PHASES = ("startup", "learn", "probe", "retest", "compress", "failure", "cleanup")
@@ -8,15 +9,20 @@ PHASES = ("startup", "learn", "probe", "retest", "compress", "failure", "cleanup
 
 def create(total, caps):
     require(caps and all(type(x) is int and x > 0 for x in [total, *caps.values()]), "budget")
-    return dict(
-        total=total, caps=dict(caps), spent=dict.fromkeys(caps, 0), queue={}, active=None, done={}
-    )
+    return {
+        "total": total,
+        "caps": dict(caps),
+        "spent": dict.fromkeys(caps, 0),
+        "queue": {},
+        "active": None,
+        "done": {},
+    }
 
 
 def enqueue(book, job, lineage, arrival, limit):
     require(lineage in book["caps"] and isinstance(job, str) and job, "unknown branch")
     require(type(arrival) is int and arrival >= 0 and type(limit) is int and limit > 0, "job")
-    task = dict(job=job, lineage=lineage, arrival=arrival, limit=limit)
+    task = {"job": job, "lineage": lineage, "arrival": arrival, "limit": limit}
     prior = book["done"].get(job) or book["queue"].get(job)
     if prior:
         require(all(prior[k] == v for k, v in task.items()), "id collision")
@@ -77,15 +83,15 @@ def report(book):
     for key in book["caps"]:
         values = sorted(r["wait"] for r in rows if r["lineage"] == key)
         wait[key] = values[ceil(0.95 * len(values)) - 1] if values else None
-    return dict(
-        jobs=len(rows),
-        spent_ms=dict(book["spent"]),
-        wait_p95_ms=wait,
-        phases_ms={k: sum(r["costs"].get(k, 0) for r in rows) for k in PHASES},
-        jobs_per_busy_second=1000 * len(rows) / total if total else None,
-        ms_per_effective=total / effective if effective else None,
-        expired=sum(r["interrupted"] and r["costs"].get("failure") == r["limit"] for r in rows)
+    return {
+        "jobs": len(rows),
+        "spent_ms": dict(book["spent"]),
+        "wait_p95_ms": wait,
+        "phases_ms": {k: sum(r["costs"].get(k, 0) for r in rows) for k in PHASES},
+        "jobs_per_busy_second": 1000 * len(rows) / total if total else None,
+        "ms_per_effective": total / effective if effective else None,
+        "expired": sum(r["interrupted"] and r["costs"].get("failure") == r["limit"] for r in rows)
         / len(rows)
         if rows
         else None,
-    )
+    }
