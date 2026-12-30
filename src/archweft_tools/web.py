@@ -14,6 +14,33 @@ class Result(NamedTuple):
     source: str
 
 
+class Hit(NamedTuple):
+    title: str
+    summary: str
+    url: str
+    source: str
+    ref: str
+
+
+class Link(NamedTuple):
+    link_id: int
+    title: str
+
+
+class Page(NamedTuple):
+    ref: str
+    title: str
+    url: str
+    source: str
+    text: str
+    links: list[Link]
+
+
+class Match(NamedTuple):
+    line: int
+    text: str
+
+
 class SearchError(RuntimeError):
     @property
     def code(self):
@@ -25,7 +52,7 @@ _channel = None
 _closed = None
 
 
-def search(query: str, max_results: int | None = None) -> list[Result]:
+def search(query: str, max_results: int | None = None) -> list[Result | Hit]:
     """Return local fixture matches or raise SearchError with a stable code."""
     if "ARCHWEFT_SEARCH_FD" not in os.environ:
         raise SearchError("disabled")
@@ -39,7 +66,30 @@ def search(query: str, max_results: int | None = None) -> list[Result]:
     ):
         raise SearchError("invalid_request")
     reply = _exchange({"op": "search", "query": query, "max_results": max_results})
-    return [Result(**item) for item in reply["results"]]
+    return [Hit(**item) if "ref" in item else Result(**item) for item in reply["results"]]
+
+
+def _page(item):
+    return Page(**{**item, "links": [Link(**link) for link in item["links"]]})
+
+
+def open(ref: str) -> Page:
+    return _page(_exchange({"op": "open", "ref": ref})["page"])
+
+
+def find(ref: str, text: str) -> list[Match]:
+    reply = _exchange({"op": "find", "ref": ref, "text": text})
+    return [Match(**match) for match in reply["matches"]]
+
+
+def click(ref: str, link_id: int) -> Page:
+    return _page(_exchange({"op": "click", "ref": ref, "link_id": link_id})["page"])
+
+
+def batch_open(refs: list[str]) -> list[Page]:
+    if type(refs) is not list or not 1 <= len(refs) <= 5:
+        raise SearchError("invalid_request")
+    return [_page(item) for item in _exchange({"op": "batch_open", "refs": refs})["pages"]]
 
 
 def practice(line: str) -> dict:
@@ -56,7 +106,10 @@ def _exchange(request):
     global _channel, _closed
     if "ARCHWEFT_SEARCH_FD" not in os.environ:
         raise SearchError("disabled")
-    packet = json.dumps(request).encode()
+    try:
+        packet = json.dumps(request, allow_nan=False).encode()
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise SearchError("invalid_request") from exc
     if len(packet) > 4096:
         raise SearchError("invalid_request")
     with _lock:

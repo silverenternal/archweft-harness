@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from . import resources, runtime
+from . import browser, resources, runtime
 from .network import channel
 from .network import policy as search_policy
 from .records import CAP, MIB, Hold, decode, dump, require, sha, valid_target
@@ -182,7 +182,9 @@ def command(fd, render=None, *, staged=False, sdk=None):
     ]
 
 
-def _invoke(script, request, timeout, policy=None, *, probe=False, search=None):
+def _invoke(
+    script, request, timeout, policy=None, *, probe=False, search=None, browser_limits=None
+):
     require(0 < timeout <= 600, "timeout")
     raw = dump(request)
     require(len(raw) <= 2 * CAP and 0 < len(script) <= MIB, "protocol cap")
@@ -192,19 +194,27 @@ def _invoke(script, request, timeout, policy=None, *, probe=False, search=None):
     peak = rss = samples = 0
     if search is not None:
         require(request.get("phase") == "learn", "search outside learning")
+    if browser_limits is not None:
+        require(search is None and request.get("phase") == "learn", "browser outside learning")
+        require(policy is not None or probe, "browser requires a delegated cgroup")
     with (
         os.fdopen(os.memfd_create("script"), "w+b") as code,
         os.fdopen(os.memfd_create("request"), "w+b") as inp,
         os.fdopen(os.memfd_create("reply"), "w+b") as out,
         channel.session(search) as (client, broker),
+        browser.session(browser_limits, render) as (browser_client, runner),
     ):
         code.write(script)
         code.seek(0)
         inp.write(raw)
         inp.seek(0)
         fd = code.fileno()
-        search_fd = client.fileno() if client is not None else None
-        sdk = channel.sdk_args(search_fd, search.max_results) if search is not None else None
+        sdk = None
+        if browser_client is not None:
+            client = browser_client
+            sdk = browser.sdk_args(client.fileno())
+        elif client is not None:
+            sdk = channel.sdk_args(client.fileno(), search.max_results)
         args = command(fd, render if gpu else None, staged=policy is not None, sdk=sdk)
         limits = {}
         with resources.group(render) if policy is not None else nullcontext() as leaf:
@@ -218,7 +228,7 @@ def _invoke(script, request, timeout, policy=None, *, probe=False, search=None):
                 stdout=out,
                 stderr=subprocess.DEVNULL,
                 env={"PATH": "/usr/bin", "LANG": "C.UTF-8"},
-                pass_fds=(fd,) if search_fd is None else (fd, search_fd),
+                pass_fds=(fd,) if client is None else (fd, client.fileno()),
                 start_new_session=True,
             )
             try:
@@ -227,6 +237,8 @@ def _invoke(script, request, timeout, policy=None, *, probe=False, search=None):
                 while proc.poll() is None:
                     if time.monotonic() - start >= timeout:
                         raise Hold("worker timeout")
+                    if runner is not None:
+                        runner.poll()
                     if gpu:
                         check_gpu(gpu, proc.pid)
                         peak = max(peak, int((gpu / "mem_info_vram_used").read_text()))
@@ -242,6 +254,10 @@ def _invoke(script, request, timeout, policy=None, *, probe=False, search=None):
                 limits = resources.sample(leaf)
         if broker is not None:
             limits["search"] = channel.finish(broker)
+        if runner is not None:
+            require(not runner.pending, "unfinished browser request")
+            runner.stop()
+            limits["browser"] = runner.audit
         seconds = time.monotonic() - start
         require(proc.returncode == 0 and seconds <= timeout, "worker failed or expired")
         out.seek(0)
@@ -325,6 +341,7 @@ def run(script, request, timeout, policy):
                 deadline - time.monotonic(),
                 policy,
                 search=search_policy.grant(policy, request["phase"]),
+                browser_limits=browser.parse(policy) if request["phase"] == "learn" else None,
             )
         finally:
             check_idle_clients()
@@ -402,11 +419,113 @@ print(json.dumps({'discovered':name, 'first_error':wrong['error'], 'trace':trace
     return {"model_run": False, "search": guard["search"], **result}
 
 
+def web_selftest(seed=None, policy=None):
+    """Offline V2 smoke test. Known bindings are for the test client only."""
+    spec = {"mode": "mock", "api_version": 2}
+    if seed is not None:
+        spec["practice_seed"] = seed
+    limits = search_policy.parse({"search": spec})
+    request = {"phase": "learn"}
+    if seed is not None:
+        variants = search_policy.INTERFACES
+        fixture = variants[seed % len(variants)]
+        request["fixture"] = fixture.tools(2)
+    script = rb"""import json, sys
+from archweft_tools import web
+fixture = json.load(sys.stdin).get("fixture")
+if fixture:
+    module, = web.practice("dir()")["names"]
+    methods = web.practice("dir(" + module + ")")["names"]
+    assert sorted(fixture) == methods
+    names = {fixture[k]: module + "." + k for k in methods}
+    def call(op, *args):
+        expr = names[op] + "(" + ",".join(map(repr, args)) + ")"
+        return web.practice(expr)
+    hits = call("search", "Python", 2)["results"]
+    refs = [r["ref"] for r in hits]
+    page = call("open", refs[0])["page"]
+    matches = call("find", refs[0], "3")["matches"]
+    other = call("click", refs[0], page["links"][0]["link_id"])["page"]
+    batch = call("batch_open", refs)["pages"]
+else:
+    hits = [r._asdict() for r in web.search("Python", 2)]
+    refs = [r["ref"] for r in hits]
+    item = web.open(refs[0])
+    page = item._asdict()
+    matches = [m._asdict() for m in web.find(refs[0], "3")]
+    other = web.click(refs[0], item.links[0].link_id)._asdict()
+    batch = [p._asdict() for p in web.batch_open(refs)]
+assert len(hits) == 2 and [p["ref"] for p in batch] == refs
+assert page["text"] == batch[0]["text"] and matches[0]["line"] == 3
+assert other["url"] == hits[1]["url"] and other["text"] == batch[1]["text"]
+print(json.dumps({"titles":[r["title"] for r in hits], "text":page["text"],
+                  "matches":matches,"followed":other["title"],"batch_size":len(batch)}))
+"""
+    result, guard = _invoke(
+        script, request, 60 if policy else 10, policy, probe=True, search=limits
+    )
+    require(guard["search"]["counts"]["page_calls"] == 5, "web probe")
+    return {"model_run": False, "search": guard["search"], **result}
+
+
+def browser_selftest(policy=None, *, online=False):
+    """Exercise a persistent page across two independent SDK submissions."""
+    fixtures = (
+        (browser.ONLINE_PROBE, browser.ONLINE_FOLLOWUP)
+        if online
+        else (browser.PROBE, browser.FOLLOWUP)
+    )
+    script = b"""import json, os, sys
+from archweft_tools import browser
+assert 'ARCHWEFT_SEARCH_FD' not in os.environ
+assert not os.path.exists('/sdk/archweft_tools/web.py')
+sources = json.load(sys.stdin)['fixtures']
+replies = [browser.run(source) for source in sources]
+assert browser.run(sources[0]) == {'error': 'budget_exhausted'}
+print(json.dumps(replies))
+"""
+    result, guard = _invoke(
+        script,
+        {"phase": "learn", "fixtures": [s.decode() for s in fixtures]},
+        90,
+        policy,
+        probe=True,
+        browser_limits=browser.Limits(
+            max_runs=2, timeout_ms=40000, allowed_hosts=("www.python.org",) if online else ()
+        ),
+    )
+    require(all("output" in r and "error" not in r for r in result), "browser selftest failed")
+    rows = [decode(r["output"].encode()) for r in result]
+    audit = guard["browser"]
+    require(audit["started"] == 1 and audit["completed"] == 2, "browser session")
+    if online:
+        require(
+            rows[0]["status"] == rows[1]["detail_status"] == 200
+            and rows[0]["release_links"] > 0
+            and rows[1]["title"]
+            and audit["egress"].get("responses", 0) >= 2,
+            "browser online probe",
+        )
+    else:
+        require(rows[1]["result"] == "ArchWeft:42", "browser isolation probe")
+    return {
+        "model_run": False,
+        "browser": audit,
+        "seconds": guard["seconds"],
+        **rows[0],
+        **rows[1],
+    }
+
+
 def preflight(script, policy):
     require(0 < len(script) <= MIB and sha(script) == policy["worker_sha256"], "worker input")
     selftest(policy)
     limits = search_policy.parse(policy)
-    if limits is not None and limits.practice_seed is not None:
+    if browser.parse(policy) is not None:
+        browser_selftest(policy)
+    elif limits is not None and limits.api_version == 2:
+        web_selftest(limits.practice_seed, policy)
+    elif limits is not None and limits.practice_seed is not None:
         practice_selftest(limits.practice_seed, policy)
     elif limits is not None:
         search_selftest(policy)

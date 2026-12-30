@@ -1,0 +1,63 @@
+{
+  "domain": "qa",
+  "initial": {},
+  "policy": {
+    "quota_mib": 256, "reserve_mib": 16384, "keep": 8, "rest_s": 45,
+    "pci": "0000:00:00.0", "render": "renderD000",
+    "worker_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "caps": {"A": 1440000, "B": 1440000},
+    "total_ms": 1440000
+  },
+  "jobs": [
+    {
+      "id": "A1", "lineage": "A", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "1 + 1", "target": "2"}],
+      "dev": [{"family": "subtract", "prompt": "2 - 1", "target": "1"}]
+    },
+    {
+      "id": "A2", "lineage": "A", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "2 + 1", "target": "3"}],
+      "dev": [{"family": "subtract", "prompt": "3 - 1", "target": "2"}]
+    },
+    {
+      "id": "A3", "lineage": "A", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "3 + 1", "target": "4"}],
+      "dev": [{"family": "subtract", "prompt": "4 - 1", "target": "3"}]
+    },
+    {
+      "id": "A4", "lineage": "A", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "4 + 1", "target": "5"}],
+      "dev": [{"family": "subtract", "prompt": "5 - 1", "target": "4"}]
+    },
+    {
+      "id": "A5", "lineage": "A", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "5 + 1", "target": "6"}],
+      "dev": [{"family": "subtract", "prompt": "6 - 1", "target": "5"}]
+    },
+    {
+      "id": "B1", "lineage": "B", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "1 + 1", "target": "2"}],
+      "dev": [{"family": "subtract", "prompt": "2 - 1", "target": "1"}]
+    },
+    {
+      "id": "B2", "lineage": "B", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "2 + 1", "target": "3"}],
+      "dev": [{"family": "subtract", "prompt": "3 - 1", "target": "2"}]
+    },
+    {
+      "id": "B3", "lineage": "B", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "3 + 1", "target": "4"}],
+      "dev": [{"family": "subtract", "prompt": "4 - 1", "target": "3"}]
+    },
+    {
+      "id": "B4", "lineage": "B", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "4 + 1", "target": "5"}],
+      "dev": [{"family": "subtract", "prompt": "5 - 1", "target": "4"}]
+    },
+    {
+      "id": "B5", "lineage": "B", "limit_ms": 240000,
+      "train": [{"family": "add", "prompt": "5 + 1", "target": "6"}],
+      "dev": [{"family": "subtract", "prompt": "6 - 1", "target": "5"}]
+    }
+  ]
+}

@@ -40,6 +40,7 @@ def broker_args(limits):
         "network/policy.py",
         "network/practice.py",
         "network/provider.py",
+        "network/pages.py",
     ):
         args += ["--ro-bind", str(root / name), "/app/archweft_harness/" + name]
     return [

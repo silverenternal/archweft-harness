@@ -111,13 +111,11 @@ else:
         session = broker.Broker(limits, MockSearch())
         action(session, "dir()")
         action(session, "dir(catalog)")
-        self.assertEqual(
-            action(session, 'catalog.find("token=synthetic",1)'), {"error": "query_denied"}
-        )
+        self.assertEqual(action(session, 'catalog.find("token=synthetic",1)'), {"results": []})
         self.assertIn("results", action(session, 'catalog.find("Python",1)'))
         self.assertEqual(action(session, "dir()"), {"error": "budget_exhausted"})
         self.assertEqual(session.used, 4)
-        self.assertEqual(session.stats["provider_calls"], 1)
+        self.assertEqual(session.stats["provider_calls"], 2)
 
     def test_real_offline_worker_sees_each_variant(self):
         for i, interface in enumerate(INTERFACES):

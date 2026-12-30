@@ -110,16 +110,21 @@
         "D04"
       ],
       "code_refs": [
-        "src/archweft_harness/schedule.py"
+        "src/archweft_harness/schedule.py",
+        "src/archweft_harness/allocation.py",
+        "src/archweft_harness/harness.py",
+        "tests/test_allocation.py",
+        "tests/test_schedule.py",
+        "tests/test_harness.py"
       ],
-      "gap": "已有按谱系配额、等待与实耗调度。一次 step 的总时长仍合记为 learn。",
-      "plan": "拆分启动、压缩、学习、评测、等待、清理和失败时间。按来源去重，增加跨池设备冷却与暂停队列。",
+      "gap": "单池支持默认配额调度、可选能力和潜力加权、单步暂停、冷却预留和分阶段结算。分数由宿主提供。仍缺跨池协调、按来源去重和实机故障验证。",
+      "plan": "结合 D03、D04 复核中断和设备释放，补齐跨池设备冷却、按来源去重、持久暂停与整段费用独立复算。",
       "acceptance": [
         "不同耗时和中断点重放下不超预算，无重复租约、饥饿和重复扣费。",
         "报告各分支等待P95、超期率、吞吐、有效修改成本及整段墙钟差额。"
       ],
       "required_evidence": "独立费用重算与调度时序",
-      "evidence": []
+      "evidence": ["docs/scheduling.md", "docs/allocation.md"]
     },
     {
       "id": "D06",

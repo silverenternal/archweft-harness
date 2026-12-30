@@ -1,10 +1,42 @@
 """Serializable single-device admission. All time amounts are integer milliseconds."""
 
+import time
+from fractions import Fraction
 from math import ceil
 
+from .allocation import Allocation, virtual_ns
 from .records import require
 
-PHASES = ("startup", "learn", "probe", "retest", "compress", "failure", "cleanup")
+CALL_PHASES = ("blind", "learn", "probe", "candidate_probe")
+PHASES = ("startup", "cooldown", *CALL_PHASES, "host", "compress", "failure", "retest", "cleanup")
+NS_PER_MS = 1_000_000
+
+
+def milliseconds(ns):
+    return (ns + NS_PER_MS - 1) // NS_PER_MS
+
+
+class JobClock:
+    """One monotonic deadline for all calls, cooldowns and state publication work."""
+
+    def __init__(self, limit_ms):
+        self.start = time.monotonic_ns()
+        self.deadline = self.start + limit_ms * NS_PER_MS
+        self.costs = {}
+        self.elapsed = 0
+
+    def remaining(self, reserve_ms):
+        left = self.deadline - time.monotonic_ns() - reserve_ms * NS_PER_MS
+        require(left > 0, "job expired")
+        return left / 1_000_000_000
+
+    def mark(self, phase, *, minimum_ms=0):
+        # Round cumulative time, never each interval: the sum must match the charge.
+        now = time.monotonic_ns()
+        require(now <= self.deadline, "job expired")
+        elapsed = max(minimum_ms, milliseconds(now - self.start))
+        self.costs[phase] = self.costs.get(phase, 0) + elapsed - self.elapsed
+        self.elapsed = elapsed
 
 
 def create(total, caps):
@@ -31,8 +63,18 @@ def enqueue(book, job, lineage, arrival, limit):
     return True
 
 
-def lease(book, now, paused=()):
+def lease(book, now, paused=(), *, allocation: Allocation | None = None):
     require(type(now) is int and now >= 0 and book["active"] is None, "busy")
+    paused = set(paused)
+    require(paused <= book["caps"].keys(), "unknown paused lineage")
+    weighted = allocation is not None
+    if book["done"]:
+        require(weighted == ("virtual_ns" in book), "allocation mode changed, use a new pool")
+    if weighted:
+        require(allocation.weights.keys() == book["caps"].keys(), "allocation lineage mismatch")
+    virtual = book.get("virtual_ns")
+    if weighted and virtual is not None:
+        require(virtual.keys() == book["caps"].keys(), "incomplete virtual time ledger")
     budget = book["total"] - sum(book["spent"].values())
     ready = []
     for job, item in book["queue"].items():
@@ -41,13 +83,22 @@ def lease(book, now, paused=()):
             continue
         if item["limit"] > min(budget, book["caps"][k] - book["spent"][k]):
             continue
-        # Charge actual service. Waiting a full branch budget offsets a full share.
-        debt = (book["spent"][k] - (now - item["arrival"])) / book["caps"][k]
-        ready.append((debt, item["arrival"], job))
+        # In weighted mode caps only constrain admission. Do not apply them twice.
+        if weighted:
+            share = virtual[k] if virtual is not None else 0
+        else:
+            share = Fraction(book["spent"][k], book["caps"][k])
+        ready.append((share, item["arrival"], job))
     if not ready:
         return None
     item = book["queue"][min(ready)[-1]]
     book["active"] = dict(item, start=now, wait=now - item["arrival"])
+    if weighted:
+        if "virtual_ns" not in book:
+            book["virtual_ns"] = dict.fromkeys(book["caps"], 0)
+        book["active"].update(
+            weight=allocation.weights[item["lineage"]], allocation_sha256=allocation.digest
+        )
     return book["active"].copy()
 
 
@@ -68,6 +119,8 @@ def settle(book, job, costs, *, effective=False, interrupted=False):
     require(task and task["job"] == job and not (interrupted and effective), "lease")
     elapsed = sum(costs.values())
     require(0 < elapsed <= task["limit"], "overrun")
+    if "virtual_ns" in book:
+        book["virtual_ns"][task["lineage"]] += virtual_ns(elapsed, task["weight"])
     book["spent"][task["lineage"]] += elapsed
     book["done"][job] = dict(task, costs=dict(costs), effective=effective, interrupted=interrupted)
     book["active"] = None
@@ -86,6 +139,7 @@ def report(book):
     return {
         "jobs": len(rows),
         "spent_ms": dict(book["spent"]),
+        **({"virtual_ns": dict(book["virtual_ns"])} if "virtual_ns" in book else {}),
         "wait_p95_ms": wait,
         "phases_ms": {k: sum(r["costs"].get(k, 0) for r in rows) for k in PHASES},
         "jobs_per_busy_second": 1000 * len(rows) / total if total else None,

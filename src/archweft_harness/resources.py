@@ -33,7 +33,7 @@ def drain(leaf):
 
 
 @contextmanager
-def group(render):
+def group(render, *, browser=False):
     require(re.fullmatch(r"renderD[0-9]+", render), "render node")
     require((BASE / "cgroup.controllers").is_file(), "unified cgroup v2 required")
     parent = Path(os.environ.get("ARCHWEFT_CGROUP", ""))
@@ -41,11 +41,12 @@ def group(render):
         parent.is_relative_to(BASE) and parent != BASE and parent.resolve(strict=True) == parent,
         "delegated cgroup required",
     )
+    prefix = "ARCHWEFT_BROWSER_" if browser else "ARCHWEFT_"
     limits = {
-        "memory.max": _limit("ARCHWEFT_MEMORY_MIB") * MIB,
-        "pids.max": _limit("ARCHWEFT_PIDS"),
+        "memory.max": _limit(prefix + "MEMORY_MIB") * MIB,
+        "pids.max": _limit(prefix + "PIDS"),
     }
-    leaf = parent / ("archweft-" + render)
+    leaf = parent / (("archweft-browser-" if browser else "archweft-") + render)
     # A stale leaf blocks admission after a host crash. Never kill an existing group.
     try:
         leaf.mkdir()

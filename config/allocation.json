@@ -1,0 +1,12 @@
+{
+  "allocation": {
+    "ability_weight": 0.4,
+    "potential_weight": 0.6,
+    "minimum_weight": 0.1,
+    "maximum_weight": 1.0
+  },
+  "scores": {
+    "A": {"ability": 0.85, "potential": 0.10},
+    "B": {"ability": 0.65, "potential": 0.90}
+  }
+}

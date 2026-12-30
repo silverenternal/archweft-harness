@@ -1,9 +1,9 @@
 """One domain, one immutable queue, four isolated calls per proposal."""
 
-import math
+import os
 import time
 
-from . import sandbox, schedule, storage
+from . import browser, sandbox, schedule, storage
 from .network import policy as search_policy
 from .records import CAP, commit, dump, preflight, read, require, sha, usage, valid_target, writer
 
@@ -37,11 +37,12 @@ def prepare(plan):
     p = plan["policy"]
     limits = {"quota_mib": 32, "reserve_mib": 16384, "keep": 2, "rest_s": 45, "total_ms": 1}
     require(
-        set(p) - {"search"} == set(limits) | {"caps", "pci", "render", "worker_sha256"}
+        set(p) - {"search", "browser"} == set(limits) | {"caps", "pci", "render", "worker_sha256"}
         and all(type(p[k]) is int and p[k] >= v for k, v in limits.items()),
         "policy",
     )
     search_policy.parse(p)
+    browser.parse(p)
     require(isinstance(plan["jobs"], list) and plan["jobs"], "queue")
     book = schedule.create(p["total_ms"], p["caps"])
     seen = {}
@@ -121,6 +122,7 @@ def status(root):
         "queued": len(data["book"]["queue"]),
         "disk_bytes": usage(root),
         **({"search_mode": data["search_mode"]} if "search_mode" in data else {}),
+        **({"browser_runtime": data["browser_runtime"]} if "browser_runtime" in data else {}),
         "report": schedule.report(data["book"]),
     }
 
@@ -139,7 +141,29 @@ def recover(root, plan):
         return status(root)
 
 
-def step(root, plan, script):
+def simulate(plan, *, allocation=None, paused=(), steps=20):
+    """Replay a fresh queue at full job cost without starting a Worker or writing a pool."""
+    require(type(steps) is int and 1 <= steps <= 100, "simulate steps must be 1..100")
+    book = prepare(plan)["book"]
+    order = []
+    for _ in range(steps):
+        active = schedule.lease(book, sum(book["spent"].values()), paused, allocation=allocation)
+        if active is None:
+            break
+        order.append(active["job"])
+        schedule.settle(book, active["job"], {"host": active["limit"]})
+    return {
+        "model_run": False,
+        "assumed_cost": "limit_ms",
+        "order": order,
+        "spent_ms": book["spent"],
+        "queued": len(book["queue"]),
+        **({"weights": allocation.weights} if allocation else {}),
+    }
+
+
+def step(root, plan, script, *, paused=(), allocation=None):
+    started = time.monotonic_ns()
     fresh = prepare(plan)
     cfg = plan["policy"]
     require(sha(script) == cfg["worker_sha256"], "worker drift")
@@ -152,7 +176,7 @@ def step(root, plan, script):
         require(book["active"] is None, "recover interrupted job first")
         if path.exists():
             status(root)
-        active = schedule.lease(book, sum(book["spent"].values()))
+        active = schedule.lease(book, sum(book["spent"].values()), paused, allocation=allocation)
         if active is None:
             return {"admitted": False, "queued": len(book["queue"])}
         branch = active["lineage"]
@@ -170,35 +194,75 @@ def step(root, plan, script):
         data["runtime_sha256"] = runtime_id
         if "search" in cfg:
             data["search_mode"] = cfg["search"]["mode"]
+        if "browser" in cfg:
+            browser_id = os.environ[browser.RUNTIME + "_SHA256"]
+            if path.exists():
+                require(data.get("browser_runtime") == browser_id, "browser runtime drift")
+            data["browser_runtime"] = browser_id
         commit(root, path, data, cfg)
-        start = time.monotonic()
+        clock = schedule.JobClock(active["limit"])
+        rest_ms = cfg["rest_s"] * 1000
         guards = []
-        search_audit = None
+        tool_audit = {}
 
         def call(req):
-            nonlocal search_audit
+            # The last two calls both use "probe" on the Worker wire.
+            index = len(guards)
+            phase = schedule.CALL_PHASES[index]
+            future_rest = (len(schedule.CALL_PHASES) - index - 1) * rest_ms
+            clock.mark("host" if guards else "startup")
             if guards or book["done"]:
+                clock.remaining(rest_ms + future_rest)
                 time.sleep(cfg["rest_s"])
-            left = active["limit"] / 1000 - (time.monotonic() - start)
-            require(left > 0, "job expired")
+                clock.mark("cooldown")
+            left = clock.remaining(future_rest)
             payload, guard = sandbox.run(script, req, left, cfg)
+            clock.mark(phase)
             if req["phase"] == "learn" and "search" in cfg:
-                search_audit = guard["guard"]["search"]
-                require(search_audit.get("mode") == "mock", "missing mock search evidence")
+                audit = guard["guard"]["search"]
+                require(audit.get("mode") == "mock", "missing mock search evidence")
+                tool_audit["search"] = audit
+            if req["phase"] == "learn" and "browser" in cfg:
+                audit = guard["guard"]["browser"]
+                require(
+                    audit.get("mode") == cfg["browser"]["mode"]
+                    and audit.get("runtime_sha256") == browser_id,
+                    "browser evidence mismatch",
+                )
+                tool_audit["browser"] = audit
             guards.append(guard)
             return payload
 
         # After any exception the durable active lease blocks reuse. Recovery charges the cap.
         new, receipt = propose(plan, job, state, call)
+        clock.mark("host")
+        clock.remaining(0)
         manifest = storage.save(root, new, cfg)
-        elapsed = max(1, math.ceil((time.monotonic() - start) * 1000))
+        clock.mark("compress", minimum_ms=1)
+        costs = clock.costs
+        elapsed = sum(costs.values())
         history.append(manifest)
         del history[: -cfg["keep"]]
         data["receipts"][job["id"]] = dict(receipt, device=guards, after=manifest["digest"])
-        schedule.settle(book, job["id"], {"learn": elapsed}, effective=receipt["accepted"])
+        schedule.settle(book, job["id"], costs, effective=receipt["accepted"])
         commit(root, path, data, cfg)
+        cleanup = time.monotonic_ns()
         storage.collect(root, [m for seq in data["history"].values() for m in seq])
-        summary = {"admitted": True, "job": job["id"], "score": receipt, "charged_ms": elapsed}
-        if search_audit is not None:
-            summary["search"] = search_audit
+        finished = time.monotonic_ns()
+        wall = max(1, schedule.milliseconds(finished - started))
+        summary = {
+            "admitted": True,
+            "job": job["id"],
+            "score": receipt,
+            "charged_ms": elapsed,
+            "phases_ms": costs,
+            "wall_ms": wall,
+            "uncharged_ms": wall - elapsed,
+            "cleanup_ms": schedule.milliseconds(finished - cleanup),
+        }
+        summary.update(tool_audit)
+        if allocation is not None:
+            summary.update(
+                lineage=branch, weight=active["weight"], allocation_sha256=allocation.digest
+            )
         return summary

@@ -66,7 +66,7 @@ class BrokerTests(unittest.TestCase):
         with patch.object(broker.time, "monotonic", return_value=10) as clock:
             rows = ask(service)["results"]
             self.assertEqual(len(rows), 2)
-            self.assertEqual(ask(service, query="  Python  ")["results"], rows)
+            self.assertEqual(ask(service)["results"], rows)
             self.assertEqual(len(ask(service, max_results=1)["results"]), 1)
             clock.return_value += 5
             self.assertEqual(ask(service)["results"], rows)
@@ -89,18 +89,38 @@ class BrokerTests(unittest.TestCase):
             dump({**REQUEST, "query": "q" * 257}),
             dump({**REQUEST, "op": "read"}),
             dump({**REQUEST, "max_results": True}),
-            dump({**REQUEST, "query": "a\nb"}),
+            dump({**REQUEST, "query": "\ud800"}),
+            dump({**REQUEST, "query": ""}),
         ):
             self.assertEqual(decode(service.handle(raw)), {"error": "invalid_request"})
         provider.search.assert_not_called()
 
-    def test_sensitive_values_not_forwarded_or_logged(self):
+    def test_text_is_forwarded_verbatim_without_logging_or_content_filtering(self):
         provider = Mock()
+        row = {
+            "title": "示例",
+            "summary": "第一行\n第二行\t原文",
+            "url": "https://example.invalid/path?q=1",
+            "source": "sample",
+        }
+        provider.search.return_value = [row]
         service = broker.Broker(policy.Limits(), provider)
-        for q in ("https://mock.invalid", "token=synthetic", "name@example.invalid", "localhost"):
-            self.assertEqual(ask(service, query=q), {"error": "query_denied"})
+        queries = (
+            "https://mock.invalid",
+            "token=synthetic",
+            "name@example.invalid",
+            "localhost",
+            "Python",
+            "  Python  ",
+            "Ｐｙｔｈｏｎ",
+            "a\nb",
+        )
+        for q in queries:
+            self.assertEqual(ask(service, query=q), {"results": [row]})
+            provider.search.assert_called_with(q, 2)
             self.assertNotIn(q, json.dumps(service.audit()))
-        provider.search.assert_not_called()
+        self.assertEqual(provider.search.call_count, len(queries))
+        self.assertNotIn(row["url"], json.dumps(service.audit()))
 
     def test_rate_window_and_budget_include_cache_hits(self):
         limits = policy.Limits(requests_per_minute=1, requests_per_job=3)
@@ -145,6 +165,13 @@ class BrokerTests(unittest.TestCase):
         service = broker.Broker(policy.Limits(max_response_bytes=128), provider)
         provider.search.return_value = [{"title": "missing source"}]
         self.assertEqual(ask(service)["error"], "invalid_response")
+        row = {"title": "", "summary": "", "url": "", "source": ""}
+        for invalid in (None, 42, "\udfff"):
+            provider.search.return_value = [{**row, "summary": invalid}]
+            self.assertEqual(ask(service)["error"], "invalid_response")
+        for oversized in ("x" * 129, "字" * 30):
+            provider.search.return_value = [{**row, "summary": oversized}]
+            self.assertEqual(ask(service)["error"], "response_too_large")
         provider.search.return_value = MockSearch().search("Python", 2)
         self.assertEqual(ask(service)["error"], "response_too_large")
         provider.search.side_effect = RuntimeError("sensitive detail")
@@ -232,7 +259,8 @@ print(json.dumps(errors))
         result, guard = sandbox._invoke(
             script, {"phase": "learn"}, 10, search=policy.Limits(requests_per_job=2)
         )
-        self.assertEqual(result, ["query_denied", "budget_exhausted"])
+        self.assertEqual(result, ["budget_exhausted"])
+        self.assertEqual(guard["search"]["counts"]["success"], 2)
         self.assertEqual(guard["search"]["charged"], 2)
         self.assertNotIn("synthetic", json.dumps(guard))
 

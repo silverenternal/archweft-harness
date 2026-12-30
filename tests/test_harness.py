@@ -1,13 +1,14 @@
 """All workers here are in-memory protocol fixtures. No model is loaded."""
 
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from archweft_harness import allocation, sandbox, schedule, storage
 from archweft_harness import harness as h
-from archweft_harness import sandbox, schedule, storage
 from archweft_harness.records import Hold, preflight, read, sha, writer
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "plan.json"
@@ -31,7 +32,7 @@ class HarnessTests(unittest.TestCase):
         disk.start().return_value.free = 2**40
         self.addCleanup(disk.stop)
         rest = patch("archweft_harness.harness.time.sleep")
-        rest.start()
+        self.sleep = rest.start()
         self.addCleanup(rest.stop)
 
     def worker(self, req):
@@ -71,6 +72,219 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(h.status(self.root)["search_mode"], "mock")
         record = read(self.root / "book.json")["receipts"][self.job["id"]]
         self.assertEqual([bool(s["guard"]) for s in record["device"]], [False, True, False, False])
+
+    def test_blocking_search_wait_is_part_of_learning_once(self):
+        self.policy["search"] = {"mode": "mock"}
+        audit = {"mode": "mock", "counts": {"requests": 1}, "charged": 1}
+        with patch("time.monotonic_ns", return_value=0) as clock:
+
+            def execute(script, req, seconds, cfg):
+                if req["phase"] == "learn":
+                    clock.return_value += 8_000_000_000
+                    return self.worker(req), {"guard": {"search": audit}}
+                return self.worker(req), {}
+
+            with patch.object(sandbox, "run", side_effect=execute):
+                result = h.step(self.root, self.plan, self.script)
+        self.assertEqual(result["phases_ms"]["learn"], 8000)
+        self.assertEqual(result["charged_ms"], 8000)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_browser_route_pins_runtime_and_only_reports_learning(self):
+        self.policy["browser"] = {"mode": "offline"}
+        digest = "b" * 64
+        audit = {"mode": "offline", "runtime_sha256": digest, "completed": 1}
+
+        def execute(script, req, seconds, cfg):
+            guard = {"browser": audit} if req["phase"] == "learn" else {}
+            return self.worker(req), {"guard": guard}
+
+        with (
+            patch.object(sandbox, "run", side_effect=execute),
+            patch.dict(os.environ, {"ARCHWEFT_BROWSER_RUNTIME_SHA256": digest}),
+        ):
+            result = h.step(self.root, self.plan, self.script)
+        self.assertEqual(result["browser"], audit)
+        self.assertNotIn("search", result)
+        self.assertEqual(h.status(self.root)["browser_runtime"], digest)
+        self.policy.pop("browser")
+        self.policy["search"] = {"mode": "mock"}
+        with self.assertRaisesRegex(ValueError, "plan drift"):
+            self.step()
+
+    def test_step_reserves_rest_and_charges_each_interval_once(self):
+        self.plan["jobs"].append(dict(self.job, id="trial2"))
+        self.policy["total_ms"] *= 2
+        self.policy["caps"]["seed"] *= 2
+        now = 0
+        timeouts = []
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds * 1_000_000_000
+
+        def execute(script, req, seconds, cfg):
+            timeouts.append(seconds)
+            advance((len(timeouts) - 1) % 4 + 1)
+            return self.worker(req), {}
+
+        save = storage.save
+        collect = storage.collect
+
+        def save_state(*args):
+            advance(5)
+            return save(*args)
+
+        def collect_state(*args):
+            advance(2)
+            return collect(*args)
+
+        def preflight_worker(*args):
+            advance(7)
+            return "a" * 64
+
+        self.sleep.side_effect = advance
+        self.preflight.side_effect = preflight_worker
+        with (
+            patch("time.monotonic_ns", side_effect=lambda: now),
+            patch.object(sandbox, "run", side_effect=execute),
+            patch.object(storage, "save", side_effect=save_state),
+            patch.object(storage, "collect", side_effect=collect_state),
+        ):
+            first = h.step(self.root, self.plan, self.script)
+            second = h.step(self.root, self.plan, self.script)
+        self.assertEqual(timeouts, [345, 344, 342, 339, 300, 299, 297, 294])
+        for result, cooldown in [(first, 135000), (second, 180000)]:
+            self.assertEqual(result["charged_ms"], cooldown + 15000)
+            self.assertEqual(
+                result["phases_ms"],
+                {
+                    "startup": 0,
+                    "host": 0,
+                    "cooldown": cooldown,
+                    "blind": 1000,
+                    "learn": 2000,
+                    "probe": 3000,
+                    "candidate_probe": 4000,
+                    "compress": 5000,
+                },
+            )
+            self.assertEqual(result["uncharged_ms"], 9000)
+            self.assertEqual(result["cleanup_ms"], 2000)
+            self.assertEqual(result["wall_ms"], result["charged_ms"] + 9000)
+        report = h.status(self.root)["report"]
+        self.assertEqual(report["spent_ms"], {"seed": 345000})
+        self.assertEqual(sum(report["phases_ms"].values()), 345000)
+        self.assertEqual(report["wait_p95_ms"], {"seed": 150000})
+
+    def test_no_more_cooldowns_or_workers_when_budget_cannot_cover_rest(self):
+        with (
+            patch("time.monotonic_ns", return_value=0) as clock,
+            patch.object(sandbox, "run") as run,
+        ):
+
+            def late_result(script, req, seconds, cfg):
+                clock.return_value = 345_000_000_000
+                return self.worker(req), {}
+
+            run.side_effect = late_result
+            with self.assertRaisesRegex(ValueError, "job expired"):
+                h.step(self.root, self.plan, self.script)
+        run.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertFalse((self.root / "objects").exists())
+        report = h.recover(self.root, self.plan)["report"]
+        self.assertEqual(report["phases_ms"]["failure"], self.job["limit_ms"])
+        self.assertEqual(sum(report["phases_ms"].values()), self.job["limit_ms"])
+
+    def test_pause_is_local_to_one_step_and_does_not_consume_a_lease(self):
+        with self.assertRaisesRegex(ValueError, "unknown paused lineage"):
+            h.step(self.root, self.plan, self.script, paused=["typo"])
+        result = h.step(self.root, self.plan, self.script, paused=["seed"])
+        self.assertEqual(result, {"admitted": False, "queued": 1})
+        self.preflight.assert_not_called()
+        self.assertFalse(list(self.root.iterdir()))
+        self.assertTrue(self.step()["admitted"])
+
+    def test_weighted_recovery_uses_pinned_weight_without_config(self):
+        config = json.loads((EXAMPLE.parents[1] / "config/allocation.json").read_text())
+        config["scores"] = {"seed": config["scores"]["A"]}
+        weights = allocation.parse(config, self.policy["caps"])
+        with patch.object(sandbox, "run", side_effect=Hold("stop")), self.assertRaises(Hold):
+            h.step(self.root, self.plan, self.script, allocation=weights)
+        active = h.status(self.root)["active"]
+        self.assertEqual(active["weight"], 0.4)
+        self.assertEqual(active["allocation_sha256"], weights.digest)
+        report = h.recover(self.root, self.plan)["report"]
+        self.assertEqual(report["virtual_ns"], {"seed": 1_200_000_000_000})
+        self.assertEqual(report["spent_ms"], self.policy["caps"])
+        with self.assertRaisesRegex(ValueError, "allocation mode"):
+            self.step()
+        with self.assertRaisesRegex(ValueError, "no interrupted lease"):
+            h.recover(self.root, self.plan)
+
+    def test_step_uses_weights_without_exposing_scores_to_worker(self):
+        config = json.loads((EXAMPLE.parents[1] / "config/allocation.json").read_text())
+        config["scores"] = {"seed": config["scores"]["B"]}
+        weights = allocation.parse(config, self.policy["caps"])
+
+        def execute(script, req, seconds, cfg):
+            sandbox.validate_request(req)
+            self.assertNotIn("allocation", cfg)
+            self.assertNotIn("scores", cfg)
+            return self.worker(req), {}
+
+        with patch.object(sandbox, "run", side_effect=execute):
+            result = h.step(self.root, self.plan, self.script, allocation=weights)
+        self.assertEqual(result["weight"], 0.8)
+        self.assertEqual(result["allocation_sha256"], weights.digest)
+        report = h.status(self.root)["report"]
+        self.assertEqual(report["virtual_ns"]["seed"], result["charged_ms"] * 1_250_000)
+
+    def test_late_snapshot_cannot_publish_candidate(self):
+        save = storage.save
+        with patch("time.monotonic_ns", return_value=0) as clock:
+
+            def late_save(*args):
+                manifest = save(*args)
+                clock.return_value = self.job["limit_ms"] * 1_000_000 + 1
+                return manifest
+
+            with (
+                patch.object(storage, "save", side_effect=late_save),
+                self.assertRaisesRegex(ValueError, "job expired"),
+            ):
+                self.step()
+        data = read(self.root / "book.json")
+        self.assertEqual(data["history"]["seed"], [])
+        self.assertEqual(data["receipts"], {})
+        self.assertEqual(data["book"]["active"]["job"], self.job["id"])
+        self.assertEqual(
+            h.recover(self.root, self.plan)["report"]["spent_ms"], self.policy["caps"]
+        )
+
+    def test_interrupt_at_each_worker_boundary_and_recover_once(self):
+        for stop in range(4):
+            with self.subTest(stop=stop), TemporaryDirectory() as folder:
+                root = Path(folder)
+                self.calls.clear()
+
+                def execute(script, request, seconds, cfg, stop=stop):
+                    if len(self.calls) == stop:
+                        raise Hold("interrupted")
+                    return self.worker(request), {}
+
+                with patch.object(sandbox, "run", side_effect=execute):
+                    with self.assertRaises(Hold):
+                        h.step(root, self.plan, self.script)
+                    with self.assertRaisesRegex(ValueError, "recover"):
+                        h.step(root, self.plan, self.script)
+                report = h.recover(root, self.plan)["report"]
+                self.assertEqual(report["spent_ms"], self.policy["caps"])
+                self.assertEqual(sum(report["phases_ms"].values()), self.job["limit_ms"])
+                self.assertEqual(len(self.calls), stop)
+                with self.assertRaisesRegex(ValueError, "no interrupted lease"):
+                    h.recover(root, self.plan)
 
     def test_preflight_failure_does_not_publish_a_lease(self):
         self.preflight.side_effect = Hold("preflight")

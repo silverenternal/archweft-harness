@@ -22,6 +22,8 @@ PYTHONPATH=src python3 -B -m archweft_harness.cli selftest --practice 0 | python
 python3 -m pip install .
 archweft-harness selftest
 archweft-harness selftest --search
+archweft-harness selftest --web
+archweft-harness selftest --web --practice 0
 archweft-harness validate examples/plan.json
 ```
 
@@ -29,18 +31,37 @@ archweft-harness validate examples/plan.json
 
 正式 step 要求独立的已审核运行时目录和已委派的 cgroup v2。首次运行请先读 [D07 配置与验收记录](docs/isolation.md)。旧实验池没有固定运行时摘要，可以查询和恢复中断，但不能直接继续领取新任务。原池保留，复测请使用新目录。
 
+## 浏览器绿线与搜索蓝线
+
+绿线为每轮学习分配一个独立的 Python 和 Chromium 环境。同一轮可多次提交程序，沿用标签页和变量，结束后统一回收。新池可选[离线计划](examples/browser-plan.json)或[限定域名的 HTTPS 计划](examples/browser-https-plan.json)。安装独立运行时后，用 `archweft-harness selftest --browser` 验证本地页面，加 `--online` 在 Python 官网搜索并打开结果。公网出口仅支持指定站点的 HTTPS GET，查询参数会外发。详见[运行时准备、适配、验证与回退](docs/browser-rollout.md)。
+
+蓝线继续按原计划使用下方搜索工具。一个实验池只选一条路径。正式浏览器路径尚未完成实机验收，现有搜索计划不会自动迁移。
+
 ## 离线模拟搜索
+
+新计划可选[工具协议 V2](docs/mock-search.md#工具协议-v2)，支持检索、读取正文、页内查找、跟随链接和批量阅读。用 `selftest --web` 验证固定 SDK，加 `--practice 0` 验证轮换模板。旧计划仍使用 V1。
 
 搜索默认关闭。加上 --search 的自检会启动一个固定的测试程序和独立的模拟搜索代理。两者分别在离线沙箱中运行，仅通过匿名本地通道通信。代理只查内置合成资料，无需密钥、模型或 GPU。查看[搜索配置、Worker 示例和测试记录](docs/mock-search.md)。
 
 可选的接口发现练习使用 `archweft-harness selftest --practice 0` 自检。练习不向模型提供接口文档、参数提示或正确调用示例。详见[仅供适配器开发者阅读的接入说明](docs/practice.md)。
+
+## 资源分配与调度预演
+
+在仓库根目录用同一份合成计划对照两种调度方式。以下命令只在内存排队，不启动 Worker，不创建实验池。
+
+```sh
+PYTHONPATH=src python3 -B -m archweft_harness.cli simulate examples/allocation-plan.json
+PYTHONPATH=src python3 -B -m archweft_harness.cli simulate examples/allocation-plan.json --allocation config/allocation.json
+```
+
+两条谱系的配额相同，总预算够跑六个等长作业。默认各跑三次。[配置示例](config/allocation.json)给出的能力和潜力分数让 B 获得 A 两倍的调度权重。第二条命令将返回 A 两次、B 四次。参见[资源分配配置手册与逐轮演算](docs/allocation.md)。
 
 ## 一步实验
 
 仅在已准备受信工作程序、独占 AMD GPU 和正式计划时使用。不要在系统运行时挂载目录内放置计划、密钥、评测数据或实验池。为每个计划提供新的空目录。命令参数顺序如下。
 
 ```text
-archweft-harness step POOL PLAN.json WORKER.py
+archweft-harness step POOL PLAN.json WORKER.py [--pause-lineage NAME] [--allocation FILE]
 archweft-harness status POOL
 archweft-harness recover POOL PLAN.json
 ```
@@ -49,7 +70,8 @@ archweft-harness recover POOL PLAN.json
 - 宿主依次运行训练盲答、带答案的学习、父本评测、候选评测。只有开发分严格改善才接纳候选。拒绝也计费。开发题用于选拔，不能用于独立确认。
 - status 校验账本和所有保留的状态块，不调用模型。若进程在持有租约时终止，recover 将该作业按上限计费并标为中断。它不重新执行任务，不会自动启动下一步。账本、配置或引用损坏时停止。
 - 每个池内按谱系保留最近 keep 份状态。分块压缩并按内容去重。默认示例为 256 MiB 池、8 MiB 单状态上限和 16 GiB 主机空闲下限。写前检查只覆盖这个池。多个池尚无统一总额。
-- 计费口径为本步开始至新状态块写回的墙钟时间，含调用间冷却，暂时统一计入 learn。最终账本提交和回收未纳入此值。当前策略不自动执行长期循环。
+- 默认优先安排已用配额比例较低的谱系。新池首次领取作业时可指定 `--allocation FILE`，按能力和潜力分配运行机会。加权池每次 step 都需提供配置。可重复指定 `--pause-lineage NAME`，仅在这一次 step 跳过指定谱系，任务仍保留。当前策略不自动执行长期循环。
+- 计费从租约落盘后开始，到状态块写回并复核为止。调度器为后续冷却预留时间，逐阶段记账。详见[调度规则和离线验证](docs/scheduling.md)。
 
 ## 适配器契约
 

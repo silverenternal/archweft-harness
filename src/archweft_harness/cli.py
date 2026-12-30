@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from . import harness, runtime, sandbox
+from . import allocation, harness, runtime, sandbox
 from .records import MIB, dump, get, input_bytes
 
 
@@ -12,22 +12,49 @@ def main():
     commands = parser.add_subparsers(dest="cmd", required=True)
     probe = commands.add_parser("selftest", help="device-free namespace check")
     probe.add_argument("--staged", metavar="RENDER", help="probe approved runtime and cgroup")
+    probe.add_argument("--web", action="store_true", help="test the five offline v2 operations")
+    probe.add_argument(
+        "--online", action="store_true", help="use Python.org for the browser probe"
+    )
     mode = probe.add_mutually_exclusive_group()
+    mode.add_argument("--browser", action="store_true", help="probe Playwright route")
     mode.add_argument("--search", action="store_true", help="exercise offline mock search")
     mode.add_argument("--practice", type=int, metavar="SEED", help="exercise tool discovery")
     commands.add_parser("inventory", help="hash a staged runtime").add_argument("root", type=Path)
-    for action in ("validate", "step", "status", "recover"):
+    for action in ("validate", "simulate", "step", "status", "recover"):
         sub = commands.add_parser(action)
-        if action != "validate":
+        if action not in ("validate", "simulate"):
             sub.add_argument("pool", type=Path)
         if action != "status":
             sub.add_argument("plan", type=Path)
+        if action in ("validate", "simulate", "step"):
+            sub.add_argument("--allocation", type=Path, help="host allocation and scores JSON")
+        if action == "simulate":
+            sub.add_argument(
+                "--steps", type=int, default=20, help="maximum jobs to replay (1..100)"
+            )
         if action == "step":
             sub.add_argument("worker", type=Path)
+        if action in ("step", "simulate"):
+            sub.add_argument(
+                "--pause-lineage",
+                action="append",
+                default=[],
+                metavar="NAME",
+                help="skip this lineage for this command only (repeatable)",
+            )
     args = parser.parse_args()
     if args.cmd == "selftest":
         policy = {"render": args.staged} if args.staged is not None else None
-        if args.practice is not None:
+        if args.online and not args.browser:
+            parser.error("--online requires --browser")
+        if args.browser:
+            if args.web:
+                parser.error("--browser and --web select different routes")
+            out = sandbox.browser_selftest(policy, online=args.online)
+        elif args.web:
+            out = sandbox.web_selftest(args.practice, policy)
+        elif args.practice is not None:
             out = sandbox.practice_selftest(args.practice, policy)
         elif args.search:
             out = sandbox.search_selftest(policy)
@@ -39,11 +66,33 @@ def main():
         out = harness.status(args.pool)
     elif args.cmd == "recover":
         out = harness.recover(args.pool, get(args.plan))
-    elif args.cmd == "validate":
-        data = harness.prepare(get(args.plan))
-        out = {"plan": data["plan"], "jobs": len(data["book"]["queue"])}
     else:
-        out = harness.step(args.pool, get(args.plan), input_bytes(args.worker, MIB))
+        plan = get(args.plan)
+        allocation_policy = None
+        if args.allocation is not None:
+            try:
+                allocation_policy = allocation.parse(get(args.allocation), plan["policy"]["caps"])
+            except (ValueError, OSError) as error:
+                parser.error(f"--allocation: {error}")
+        if args.cmd == "validate":
+            data = harness.prepare(plan)
+            out = {"plan": data["plan"], "jobs": len(data["book"]["queue"])}
+            if allocation_policy:
+                out.update(
+                    weights=allocation_policy.weights, allocation_sha256=allocation_policy.digest
+                )
+        elif args.cmd == "simulate":
+            out = harness.simulate(
+                plan, allocation=allocation_policy, paused=args.pause_lineage, steps=args.steps
+            )
+        else:
+            out = harness.step(
+                args.pool,
+                plan,
+                input_bytes(args.worker, MIB),
+                paused=args.pause_lineage,
+                allocation=allocation_policy,
+            )
     print(dump(out).decode())
 
 

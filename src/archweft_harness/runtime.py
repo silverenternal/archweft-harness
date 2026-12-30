@@ -82,9 +82,9 @@ def inventory(root):
     }
 
 
-def approved_mounts():
-    root = Path(os.environ.get("ARCHWEFT_RUNTIME", ""))
-    expected = os.environ.get("ARCHWEFT_RUNTIME_SHA256", "")
+def approved_mounts(variable="ARCHWEFT_RUNTIME"):
+    root = Path(os.environ.get(variable, ""))
+    expected = os.environ.get(variable + "_SHA256", "")
     require(re.fullmatch("[a-f0-9]{64}", expected), "missing runtime approval")
     require(inventory(root)["sha256"] == expected, "runtime drift")
     args = []

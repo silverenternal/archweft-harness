@@ -29,6 +29,8 @@ PYTHONPATH=src python3 -B -m archweft_harness.cli selftest --practice 0
 
 ## 计划配置
 
+下文的单方法示例使用 V1。启用[工具协议 V2](mock-search.md#工具协议-v2) 后，目录返回五个方法名。每套模板独立命名，同一作业内不变。批量阅读额外接受一个字符串字面量列表。适配器仍只需调用 `web.practice(line)`，不向模型提供映射表或示例。
+
 在独立测试计划的 policy 下启用以下字段。改变计划需使用新实验池。
 
 ~~~json
