@@ -3,8 +3,9 @@
 import argparse
 from pathlib import Path
 
-from . import allocation, harness, runtime, sandbox
+from . import allocation, credit, harness, runtime, sandbox
 from .records import MIB, dump, get, input_bytes
+from .replay import Replay
 
 
 def main():
@@ -21,6 +22,9 @@ def main():
     mode.add_argument("--search", action="store_true", help="exercise offline mock search")
     mode.add_argument("--practice", type=int, metavar="SEED", help="exercise tool discovery")
     commands.add_parser("inventory", help="hash a staged runtime").add_argument("root", type=Path)
+    replay = commands.add_parser("replay", help="simulate credit, population and slots offline")
+    replay.add_argument("scenario", type=Path)
+    replay.add_argument("--credit", type=Path, required=True, help="harness policy TOML")
     for action in ("validate", "simulate", "step", "status", "recover"):
         sub = commands.add_parser(action)
         if action not in ("validate", "simulate"):
@@ -28,7 +32,14 @@ def main():
         if action != "status":
             sub.add_argument("plan", type=Path)
         if action in ("validate", "simulate", "step"):
-            sub.add_argument("--allocation", type=Path, help="host allocation and scores JSON")
+            modes = sub.add_mutually_exclusive_group()
+            modes.add_argument("--allocation", type=Path, help="host allocation and scores JSON")
+            modes.add_argument(
+                "--credit", type=Path, help="opt in to whole-job credit accounting (TOML)"
+            )
+            sub.add_argument(
+                "--scores", type=Path, help="trusted lineage scores JSON for --credit"
+            )
         if action == "simulate":
             sub.add_argument(
                 "--steps", type=int, default=20, help="maximum jobs to replay (1..100)"
@@ -62,6 +73,11 @@ def main():
             out = sandbox.selftest(policy)
     elif args.cmd == "inventory":
         out = runtime.inventory(args.root)
+    elif args.cmd == "replay":
+        try:
+            out = Replay(credit.load(args.credit), get(args.scenario)).run()
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     elif args.cmd == "status":
         out = harness.status(args.pool)
     elif args.cmd == "recover":
@@ -69,6 +85,25 @@ def main():
     else:
         plan = get(args.plan)
         allocation_policy = None
+        credits = None
+        if bool(args.credit) != bool(args.scores):
+            parser.error("--credit and --scores must be provided together")
+        if args.credit:
+            try:
+                harness.prepare(plan)
+                credits = credit.bind(
+                    credit.load(args.credit), get(args.scores), plan["policy"]["caps"]
+                )
+                if credits.config["scheduler"]["slots"] != 1:
+                    parser.error("multiple slots require replay")
+                policy = credits.config["credit"]
+                if all(
+                    j["limit_ms"] * policy["credit_per_ms"] > policy["total_credit"]
+                    for j in plan["jobs"]
+                ):
+                    parser.error("credit_capacity_exceeded")
+            except (ValueError, OSError) as error:
+                parser.error(f"--credit: {error}")
         if args.allocation is not None:
             try:
                 allocation_policy = allocation.parse(get(args.allocation), plan["policy"]["caps"])
@@ -77,13 +112,23 @@ def main():
         if args.cmd == "validate":
             data = harness.prepare(plan)
             out = {"plan": data["plan"], "jobs": len(data["book"]["queue"])}
+            if credits:
+                out.update(
+                    credit_sha256=credits.digest,
+                    scores_sha256=credits.scores_digest,
+                    weight_units=credits.units,
+                )
             if allocation_policy:
                 out.update(
                     weights=allocation_policy.weights, allocation_sha256=allocation_policy.digest
                 )
         elif args.cmd == "simulate":
             out = harness.simulate(
-                plan, allocation=allocation_policy, paused=args.pause_lineage, steps=args.steps
+                plan,
+                allocation=allocation_policy,
+                paused=args.pause_lineage,
+                steps=args.steps,
+                credits=credits,
             )
         else:
             out = harness.step(
@@ -92,6 +137,7 @@ def main():
                 input_bytes(args.worker, MIB),
                 paused=args.pause_lineage,
                 allocation=allocation_policy,
+                credits=credits,
             )
     print(dump(out).decode())
 

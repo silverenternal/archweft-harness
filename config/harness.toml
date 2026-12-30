@@ -1,0 +1,36 @@
+# v1。step 仅支持单卡整项，切片和多卡参数供 replay 使用。
+version = 1
+
+[credit]
+total_credit = 10000000
+credit_per_ms = 1
+reclaim_ratio = 0.5
+redistribute_below_ratio = 0.2
+
+[allocation]
+ability_weight = 0.4
+potential_weight = 0.6
+minimum_weight = 0.1
+maximum_weight = 1.0
+
+[lineage]
+max_children_per_model = 3
+keep_top_n = 32
+ranking_evaluations = 3
+initial_potential = 0.5
+
+[retirement]
+minimum_evaluations = 5
+baseline_source = "parent_ability_at_birth"
+baseline_statistic = "median"
+parent_evaluations = 3
+consecutive_below_baseline = 3
+auto_retire = false
+
+[scheduler]
+slots = 1
+quantum_ms = 120000
+max_yields_per_job = 2
+max_switch_overhead_ms = 60000
+max_ready_wait_ms = 600000
+group_by_root = false

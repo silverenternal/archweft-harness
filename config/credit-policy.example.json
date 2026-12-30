@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "credit": {
+    "total_credit": 10000000,
+    "credit_per_ms": 1,
+    "reclaim_ratio": 0.5,
+    "redistribute_below_ratio": 0.2
+  },
+  "allocation": {
+    "ability_weight": 0.4,
+    "potential_weight": 0.6,
+    "minimum_weight": 0.1,
+    "maximum_weight": 1.0
+  },
+  "lineage": {
+    "max_children_per_model": 3,
+    "keep_top_n": 32,
+    "ranking_evaluations": 3,
+    "initial_potential": 0.5
+  },
+  "retirement": {
+    "minimum_evaluations": 5,
+    "baseline_source": "parent_ability_at_birth",
+    "baseline_statistic": "median",
+    "parent_evaluations": 3,
+    "consecutive_below_baseline": 3,
+    "auto_retire": false
+  }
+}

@@ -56,12 +56,19 @@ PYTHONPATH=src python3 -B -m archweft_harness.cli simulate examples/allocation-p
 
 两条谱系的配额相同，总预算够跑六个等长作业。默认各跑三次。[配置示例](config/allocation.json)给出的能力和潜力分数让 B 获得 A 两倍的调度权重。第二条命令将返回 A 两次、B 四次。参见[资源分配配置手册与逐轮演算](docs/allocation.md)。
 
+另可在新池启用 [Credit 账户与分配策略](docs/credit-runbook.md)。单卡作业按上限预留、按实耗结算。时间片、多卡和生命周期决策提供离线事件模拟。设计背景见[联合评审稿](docs/credit-policy-brief.md)。
+
+```sh
+PYTHONPATH=src python3 -B -m archweft_harness.cli simulate examples/allocation-plan.json --credit config/harness.toml --scores examples/credit-scores.json
+PYTHONPATH=src python3 -B -m archweft_harness.cli replay examples/credit-replay.json --credit config/harness.toml
+```
+
 ## 一步实验
 
 仅在已准备受信工作程序、独占 AMD GPU 和正式计划时使用。不要在系统运行时挂载目录内放置计划、密钥、评测数据或实验池。为每个计划提供新的空目录。命令参数顺序如下。
 
 ```text
-archweft-harness step POOL PLAN.json WORKER.py [--pause-lineage NAME] [--allocation FILE]
+archweft-harness step POOL PLAN.json WORKER.py [--pause-lineage NAME] [--allocation FILE | --credit FILE --scores FILE]
 archweft-harness status POOL
 archweft-harness recover POOL PLAN.json
 ```

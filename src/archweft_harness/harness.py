@@ -141,13 +141,15 @@ def recover(root, plan):
         return status(root)
 
 
-def simulate(plan, *, allocation=None, paused=(), steps=20):
+def simulate(plan, *, allocation=None, paused=(), steps=20, credits=None):
     """Replay a fresh queue at full job cost without starting a Worker or writing a pool."""
     require(type(steps) is int and 1 <= steps <= 100, "simulate steps must be 1..100")
     book = prepare(plan)["book"]
     order = []
     for _ in range(steps):
-        active = schedule.lease(book, sum(book["spent"].values()), paused, allocation=allocation)
+        active = schedule.lease(
+            book, sum(book["spent"].values()), paused, allocation=allocation, credits=credits
+        )
         if active is None:
             break
         order.append(active["job"])
@@ -155,6 +157,7 @@ def simulate(plan, *, allocation=None, paused=(), steps=20):
     return {
         "model_run": False,
         "assumed_cost": "limit_ms",
+        **({"credit": book["credit"]} if "credit" in book else {}),
         "order": order,
         "spent_ms": book["spent"],
         "queued": len(book["queue"]),
@@ -162,21 +165,26 @@ def simulate(plan, *, allocation=None, paused=(), steps=20):
     }
 
 
-def step(root, plan, script, *, paused=(), allocation=None):
+def step(root, plan, script, *, paused=(), allocation=None, credits=None):
     started = time.monotonic_ns()
     fresh = prepare(plan)
+    if credits is not None:
+        require(credits.config["scheduler"]["slots"] == 1, "multi-slot is replay only")
+        fresh["schema"] = 2
     cfg = plan["policy"]
     require(sha(script) == cfg["worker_sha256"], "worker drift")
     with writer(root):
         path = root / "book.json"
         require(path.exists() or not any(root.iterdir()), "new pool must be empty")
         data = read(path) if path.exists() else fresh
-        require(data["plan"] == fresh["plan"] and data["schema"] == 1, "plan drift")
+        require(data["plan"] == fresh["plan"] and data["schema"] == fresh["schema"], "plan drift")
         book = data["book"]
         require(book["active"] is None, "recover interrupted job first")
         if path.exists():
             status(root)
-        active = schedule.lease(book, sum(book["spent"].values()), paused, allocation=allocation)
+        active = schedule.lease(
+            book, sum(book["spent"].values()), paused, allocation=allocation, credits=credits
+        )
         if active is None:
             return {"admitted": False, "queued": len(book["queue"])}
         branch = active["lineage"]
@@ -261,6 +269,8 @@ def step(root, plan, script, *, paused=(), allocation=None):
             "cleanup_ms": schedule.milliseconds(finished - cleanup),
         }
         summary.update(tool_audit)
+        if credits is not None:
+            summary.update(credit=book["credit"], credit_epoch=active["credit_epoch"])
         if allocation is not None:
             summary.update(
                 lineage=branch, weight=active["weight"], allocation_sha256=allocation.digest

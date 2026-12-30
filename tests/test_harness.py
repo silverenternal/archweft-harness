@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from archweft_harness import allocation, sandbox, schedule, storage
+from archweft_harness import allocation, credit, sandbox, schedule, storage
 from archweft_harness import harness as h
 from archweft_harness.records import Hold, preflight, read, sha, writer
 
@@ -57,6 +57,43 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(self.step()["admitted"])
         self.assertEqual(h.status(self.root)["report"]["jobs"], 1)
         self.assertEqual(len(self.calls), 4)
+
+    def test_persistent_credit_step_and_recovery(self):
+        cfg = credit.load(EXAMPLE.parents[1] / "config/harness.toml")
+        scores = {"seed": {"ability": 0.7, "potential": 0.5}}
+        policy = credit.bind(cfg, scores, self.policy["caps"])
+        self.policy["total_ms"] *= 2
+        self.policy["caps"]["seed"] *= 2
+        self.plan["jobs"].append(dict(self.job, id="trial2"))
+        with patch.object(
+            sandbox, "run", side_effect=lambda script, req, seconds, policy: (self.worker(req), {})
+        ):
+            result = h.step(self.root, self.plan, self.script, credits=policy)
+        self.assertEqual(result["credit"]["public"], result["charged_ms"])
+        with self.assertRaisesRegex(ValueError, "plan drift"):
+            self.step()
+        with (
+            patch.object(sandbox, "run", side_effect=Hold("fixture failure")),
+            self.assertRaises(Hold),
+        ):
+            h.step(self.root, self.plan, self.script, credits=policy)
+        state = h.status(self.root)["report"]["credit"]
+        self.assertEqual(state["held"]["trial2"]["left_ms"], self.job["limit_ms"])
+        state = h.recover(self.root, self.plan)["report"]["credit"]
+        self.assertFalse(state["held"])
+        self.assertEqual(state["public"], result["charged_ms"] + self.job["limit_ms"])
+        with self.assertRaisesRegex(ValueError, "no interrupted lease"):
+            h.recover(self.root, self.plan)
+
+    def test_credit_preflight_failure_leaves_no_lease(self):
+        cfg = credit.load(EXAMPLE.parents[1] / "config/harness.toml")
+        policy = credit.bind(
+            cfg, {"seed": {"ability": 0.5, "potential": 0.5}}, self.policy["caps"]
+        )
+        self.preflight.side_effect = Hold("no device")
+        with self.assertRaises(Hold):
+            h.step(self.root, self.plan, self.script, credits=policy)
+        self.assertFalse((self.root / "book.json").exists())
 
     def test_mock_search_step_records_only_learning_audit(self):
         self.policy["search"] = {"mode": "mock"}

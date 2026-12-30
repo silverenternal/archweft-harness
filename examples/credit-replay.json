@@ -1,0 +1,12 @@
+{
+  "total_ms": 900000,
+  "caps": {"A": 600000, "B": 300000},
+  "scores": {
+    "A": {"ability": 0.95, "potential": 0.70},
+    "B": {"ability": 0.25, "potential": 0.50}
+  },
+  "jobs": [
+    {"id": "A1", "model": "A", "limit_ms": 600000, "learn_ms": 240000},
+    {"id": "B1", "model": "B", "limit_ms": 300000, "learn_ms": 20000}
+  ]
+}

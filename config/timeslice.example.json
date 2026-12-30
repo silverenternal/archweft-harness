@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "slots": 1,
+  "quantum_ms": 120000,
+  "max_yields_per_job": 2,
+  "max_switch_overhead_ms": 60000,
+  "max_ready_wait_ms": 600000,
+  "group_by_root": false
+}
